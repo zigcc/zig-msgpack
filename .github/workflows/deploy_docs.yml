@@ -12,17 +12,10 @@ on:
 
     # Allows you to run this workflow manually from the Actions tab
     workflow_dispatch:
-        inputs:
-            logLevel:
-                description: "Log level"
-                required: true
-                default: "warning"
-            tags:
-                description: "deploy docs"
 
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
-    contents: write
+    contents: read
     pages: write
     id-token: write
 
@@ -42,16 +35,19 @@ jobs:
             (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
         steps:
             - name: Checkout
-              uses: actions/checkout@v3
+              uses: actions/checkout@v7
               with:
                   fetch-depth: 0 # Not needed if lastUpdated is not enabled
+                  # workflow_run checks out the default branch by default;
+                  # use the commit that actually triggered the run.
+                  ref: ${{ github.event.workflow_run.head_sha || github.sha }}
             - uses: mlugg/setup-zig@v2
               with:
-                  cache: false
+                  use-cache: false
             - name: Generate Docs
               run: zig build docs
             - name: Upload artifact
-              uses: actions/upload-pages-artifact@v3
+              uses: actions/upload-pages-artifact@v5
               with:
                   path: ./zig-out/docs
     deploy:
@@ -63,4 +59,4 @@ jobs:
         steps:
             - name: Deploy to GitHub Pages
               id: deployment
-              uses: actions/deploy-pages@v4
+              uses: actions/deploy-pages@v5
