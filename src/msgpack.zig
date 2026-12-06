@@ -1334,10 +1334,24 @@ pub const Map = struct {
     /// Put or update a key-value pair (internal, no cloning)
     /// Used by deserialization where keys are already allocated
     fn putInternal(self: *Self, key: Payload, value: Payload) !void {
+        return self.putInternalMode(key, value, false);
+    }
+
+    /// Like `putInternal`, for keys whose leaves are borrowed from an input
+    /// buffer: a replaced duplicate key releases only its containers.
+    fn putInternalBorrowed(self: *Self, key: Payload, value: Payload) !void {
+        return self.putInternalMode(key, value, true);
+    }
+
+    fn putInternalMode(self: *Self, key: Payload, value: Payload, comptime borrowed: bool) !void {
         const gop = try self.map.getOrPut(key);
         if (gop.found_existing) {
             // Key already exists, free the old key and update value
-            gop.key_ptr.free(self.allocator);
+            if (comptime borrowed) {
+                gop.key_ptr.freeBorrowed(self.allocator);
+            } else {
+                gop.key_ptr.free(self.allocator);
+            }
             gop.key_ptr.* = key;
             gop.value_ptr.* = value;
         } else {
@@ -1443,6 +1457,9 @@ pub const Map = struct {
 /// `free` releases the whole tree. To keep part of a tree, detach the wanted
 /// children first with `take` or `Map.fetchRemove`, then free the remainder
 /// (possibly with `freeShallow`).
+///
+/// Borrowed decoding (`SliceDecoder`) keeps `str`, `bin` and `ext` bodies as
+/// slices into the input; release those trees with `freeBorrowed` instead.
 ///
 /// Note: The payload and its subvalues must have the same allocator
 pub const Payload = union(enum) {
@@ -1669,20 +1686,20 @@ pub const Payload = union(enum) {
             map: PayloadHashMap,
         },
 
-        fn enqueue(payload: Payload, pending: *?*FreeNode, allocator: Allocator) void {
+        fn enqueue(payload: Payload, pending: *?*FreeNode, allocator: Allocator, comptime skip_leaves: bool) void {
             var current = payload;
             while (true) {
                 switch (current) {
                     .str => |s| {
-                        allocator.free(s.value());
+                        if (!skip_leaves) allocator.free(s.value());
                         return;
                     },
                     .bin => |b| {
-                        allocator.free(b.value());
+                        if (!skip_leaves) allocator.free(b.value());
                         return;
                     },
                     .ext => |e| {
-                        allocator.free(e.data);
+                        if (!skip_leaves) allocator.free(e.data);
                         return;
                     },
                     .arr => |arr| {
@@ -1718,13 +1735,27 @@ pub const Payload = union(enum) {
     /// Free all owned memory without allocating or recursing.
     /// The allocator must be the one used for this payload and its children.
     pub fn free(self: Payload, allocator: Allocator) void {
+        self.freeMode(allocator, false);
+    }
+
+    /// Free a payload whose `str`, `bin` and `ext` bodies are borrowed from an
+    /// input buffer (see `SliceDecoder`), releasing only arrays and maps.
+    ///
+    /// Leaves are skipped: owned leaves mixed into the tree would leak. Use
+    /// `deepClone` to turn a borrowed tree into an owned one. The allocator
+    /// must be the one used for the containers.
+    pub fn freeBorrowed(self: Payload, allocator: Allocator) void {
+        self.freeMode(allocator, true);
+    }
+
+    fn freeMode(self: Payload, allocator: Allocator, comptime skip_leaves: bool) void {
         comptime {
             std.debug.assert(@sizeOf(FreeNode) <= @sizeOf(Payload));
             std.debug.assert(@alignOf(FreeNode) <= @alignOf(Payload));
         }
 
         var pending: ?*FreeNode = null;
-        FreeNode.enqueue(self, &pending, allocator);
+        FreeNode.enqueue(self, &pending, allocator, skip_leaves);
         while (pending) |node| {
             // Copy the frame before freeing the container that stores it.
             const frame = node.*;
@@ -1733,7 +1764,7 @@ pub const Payload = union(enum) {
                 .arr => |arr| {
                     // Element zero now holds the frame, not a Payload.
                     for (arr[1..]) |item| {
-                        FreeNode.enqueue(item, &pending, allocator);
+                        FreeNode.enqueue(item, &pending, allocator, skip_leaves);
                     }
                     allocator.free(arr);
                 },
@@ -1743,10 +1774,10 @@ pub const Payload = union(enum) {
                     // Only the first key was displaced. Its value still needs cleanup.
                     // Iteration uses occupancy metadata, never hashes the overwritten key.
                     const first = it.next().?;
-                    FreeNode.enqueue(first.value_ptr.*, &pending, allocator);
+                    FreeNode.enqueue(first.value_ptr.*, &pending, allocator, skip_leaves);
                     while (it.next()) |entry| {
-                        FreeNode.enqueue(entry.key_ptr.*, &pending, allocator);
-                        FreeNode.enqueue(entry.value_ptr.*, &pending, allocator);
+                        FreeNode.enqueue(entry.key_ptr.*, &pending, allocator, skip_leaves);
+                        FreeNode.enqueue(entry.value_ptr.*, &pending, allocator, skip_leaves);
                     }
                     table.deinit();
                 },
@@ -2583,6 +2614,18 @@ fn EncoderCore(
     };
 }
 
+/// True when `Context` is a pointer to a type exposing `borrow(len)`, which
+/// opts the decoder into zero-copy str/bin/ext bodies (see `SliceSource`).
+fn contextCanBorrow(comptime Context: type) bool {
+    return switch (@typeInfo(Context)) {
+        .pointer => |ptr| switch (@typeInfo(ptr.child)) {
+            .@"struct" => @hasDecl(ptr.child, "borrow"),
+            else => false,
+        },
+        else => false,
+    };
+}
+
 // Decoding has its own context and runtime limits; it never requires a writer.
 fn DecoderCore(
     comptime ReadContext: type,
@@ -2594,6 +2637,9 @@ fn DecoderCore(
         parse_limits: ParseLimits,
 
         const Self = @This();
+
+        /// Zero-copy mode is selected by the read context, not a runtime flag.
+        const borrowed = contextCanBorrow(ReadContext);
 
         fn readFrom(self: Self, bytes: []u8) !usize {
             return readFn(self.read_context, bytes);
@@ -2611,15 +2657,20 @@ fn DecoderCore(
         }
 
         inline fn readData(self: Self, allocator: Allocator, len: usize) ![]u8 {
-            const data = try allocator.alloc(u8, len);
-            errdefer allocator.free(data);
-            const data_len = try self.readFrom(data);
+            if (comptime borrowed) {
+                // The context owns the bytes; the payload only points into them.
+                return @constCast(try self.read_context.borrow(len));
+            } else {
+                const data = try allocator.alloc(u8, len);
+                errdefer allocator.free(data);
+                const data_len = try self.readFrom(data);
 
-            if (data_len != len) {
-                return MsgPackError.LengthReading;
+                if (data_len != len) {
+                    return MsgPackError.LengthReading;
+                }
+
+                return data;
             }
-
-            return data;
         }
 
         /// Generic integer read helper
@@ -3078,9 +3129,7 @@ fn DecoderCore(
         /// Read non-timestamp EXT data
         inline fn readRegularExt(self: Self, ext_type: i8, len: usize, allocator: Allocator) !Payload {
             try self.validateExtLength(len);
-            const ext_data = try allocator.alloc(u8, len);
-            errdefer allocator.free(ext_data);
-            _ = try self.readFrom(ext_data);
+            const ext_data = try self.readData(allocator, len);
             return Payload{ .ext = EXT{ .type = ext_type, .data = ext_data } };
         }
 
@@ -3218,6 +3267,15 @@ fn DecoderCore(
             remaining_pairs: usize,
         };
 
+        /// Release a decoded value with this decoder's ownership mode.
+        inline fn freePayload(payload: Payload, allocator: Allocator) void {
+            if (comptime borrowed) {
+                payload.freeBorrowed(allocator);
+            } else {
+                payload.free(allocator);
+            }
+        }
+
         /// Clean up parse stack on error
         fn cleanupParseStack(stack: *std.ArrayList(ParseState), allocator: Allocator) void {
             // Pop and free all states from the stack
@@ -3227,7 +3285,7 @@ fn DecoderCore(
                     .array => |arr_state| {
                         // Free already parsed elements
                         for (arr_state.items[0..arr_state.current_index]) |item| {
-                            item.free(allocator);
+                            freePayload(item, allocator);
                         }
                         // Free the array itself
                         allocator.free(arr_state.items);
@@ -3235,7 +3293,7 @@ fn DecoderCore(
                     .map => |map_state| {
                         // Free current_key if it exists (orphaned key waiting for value)
                         if (map_state.current_key) |key| {
-                            key.free(allocator);
+                            freePayload(key, allocator);
                         }
                         // Free the map and its contents
                         var map_copy = map_state.map;
@@ -3244,8 +3302,8 @@ fn DecoderCore(
                         while (it.next()) |entry| {
                             // Need to cast away const since we own the keys and need to free them
                             const key_ptr_mut: *Payload = @constCast(entry.key_ptr);
-                            key_ptr_mut.free(allocator);
-                            entry.value_ptr.free(allocator);
+                            freePayload(key_ptr_mut.*, allocator);
+                            freePayload(entry.value_ptr.*, allocator);
                         }
                     },
                 }
@@ -3434,7 +3492,7 @@ fn DecoderCore(
 
                         // Validate binary length
                         if (val.len > self.parse_limits.max_bin_length) {
-                            allocator.free(val);
+                            if (comptime !borrowed) allocator.free(val);
                             return MsgPackError.BinDataLengthTooLong;
                         }
 
@@ -3522,7 +3580,7 @@ fn DecoderCore(
                 // Fill parent container or set root
                 if (needs_parent_fill) {
                     // Add errdefer to clean up current_payload if parent fill fails
-                    errdefer current_payload.free(allocator);
+                    errdefer freePayload(current_payload, allocator);
 
                     if (parse_stack.items.len == 0) {
                         // No parent, this is the root
@@ -3587,8 +3645,12 @@ fn DecoderCore(
                 .map_value => {
                     var map_state = &parent.data.map;
                     const key = map_state.current_key orelse return MsgPackError.Internal;
-                    // Use putInternal to avoid cloning already-allocated deserialized keys
-                    try map_state.map.putInternal(key, child);
+                    // Avoid cloning already-allocated deserialized keys.
+                    if (comptime borrowed) {
+                        try map_state.map.putInternalBorrowed(key, child);
+                    } else {
+                        try map_state.map.putInternal(key, child);
+                    }
                     map_state.current_key = null;
                     map_state.remaining_pairs -= 1;
 
@@ -4511,6 +4573,86 @@ pub const Decoder = struct {
         return bytes.len;
     }
 };
+
+/// Slice-backed byte source for `SliceDecoder`.
+///
+/// Exposing `borrow` is what opts the decoder into zero-copy mode:
+/// `DecoderCore` hands out windows into `input` instead of allocating copies.
+const SliceSource = struct {
+    input: []const u8,
+    pos: usize = 0,
+
+    const Error = error{EndOfStream};
+
+    fn read(self: *SliceSource, bytes: []u8) Error!usize {
+        const remaining = self.input.len - self.pos;
+        const len = @min(bytes.len, remaining);
+        @memcpy(bytes[0..len], self.input[self.pos..][0..len]);
+        self.pos += len;
+        return len;
+    }
+
+    /// Must stay `pub`: `contextCanBorrow` detects zero-copy support with
+    /// `@hasDecl`, which only sees public declarations.
+    pub fn borrow(self: *SliceSource, len: usize) Error![]const u8 {
+        if (len > self.input.len - self.pos) return error.EndOfStream;
+        const slice = self.input[self.pos..][0..len];
+        self.pos += len;
+        return slice;
+    }
+};
+
+/// Decodes MessagePack values from an in-memory buffer with zero-copy
+/// `str`, `bin` and `ext` bodies.
+///
+/// Unlike `Decoder`, which copies every string into freshly allocated memory,
+/// the returned payload's `str`, `bin` and `ext` values are slices into
+/// `input`; only arrays and maps are allocated. The payload is therefore valid
+/// only while `input` remains valid, and must be released with
+/// `Payload.freeBorrowed` instead of `Payload.free`.
+///
+/// `bin` and `ext` are exposed as `[]u8` for API compatibility, but the
+/// underlying buffer is borrowed and must be treated as read-only.
+///
+/// Typed decoding is intentionally not exposed here: `readAs` returns raw
+/// slices to the caller, whose ownership would be ambiguous in borrowed mode.
+///
+/// Example:
+/// ```zig
+/// var decoder = msgpack.SliceDecoder{ .input = encoded };
+/// const payload = try decoder.read(allocator);
+/// defer payload.freeBorrowed(allocator);
+/// ```
+pub const SliceDecoder = struct {
+    input: []const u8,
+    pos: usize = 0,
+    limits: ParseLimits = .{},
+
+    pub fn init(input: []const u8) SliceDecoder {
+        return .{ .input = input };
+    }
+
+    /// Read exactly one payload, advancing `pos`. Trailing input is left for
+    /// subsequent reads. On error, input may be partially consumed.
+    pub fn read(self: *SliceDecoder, allocator: Allocator) !Payload {
+        var source = SliceSource{ .input = self.input, .pos = self.pos };
+        errdefer self.pos = source.pos;
+        const decoder = DecoderCore(*SliceSource, SliceSource.Error, SliceSource.read){
+            .read_context = &source,
+            .parse_limits = self.limits,
+        };
+        const payload = try decoder.read(allocator);
+        self.pos = source.pos;
+        return payload;
+    }
+};
+
+/// One-shot zero-copy decode of a single value from `input`.
+/// Release the result with `Payload.freeBorrowed`.
+pub fn decodeBorrowed(input: []const u8, allocator: Allocator) !Payload {
+    var decoder = SliceDecoder.init(input);
+    return decoder.read(allocator);
+}
 
 const IoWriterContext = struct {
     writer: *std.Io.Writer,

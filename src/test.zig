@@ -6668,3 +6668,131 @@ test "typed API: enum wire format" {
     try typedEncodeWithOptions(&str_writer, TypedColor.green, .{ .enum_as_string = true });
     try std.testing.expectEqualSlices(u8, &.{ 0xa5, 'g', 'r', 'e', 'e', 'n' }, str_writer.buffered());
 }
+
+// ============================================================================
+// Borrowed (zero-copy) Decoding
+// ============================================================================
+
+/// True when `slice` points inside `input` (empty slices are always accepted).
+fn pointsInto(input: []const u8, slice: []const u8) bool {
+    if (slice.len == 0) return true;
+    const input_start = @intFromPtr(input.ptr);
+    const slice_start = @intFromPtr(slice.ptr);
+    return slice_start >= input_start and slice_start + slice.len <= input_start + input.len;
+}
+
+test "borrowed decode: str/bin/ext are slices into the input" {
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const encoder = msgpack.Encoder{ .writer = &writer };
+
+    var original = Payload.mapPayload(allocator);
+    defer original.free(allocator);
+    try original.mapPut("name", try Payload.strToPayload("Alice", allocator));
+    try original.mapPut("blob", try Payload.binToPayload(&.{ 1, 2, 3 }, allocator));
+    try original.mapPut("ext", try Payload.extToPayload(7, &.{ 9, 8 }, allocator));
+    try original.mapPut("ts", Payload.timestampToPayload(1_700_000_000, 123));
+    try original.mapPut("ts96", Payload.timestampToPayload(-1, 500));
+
+    var list = try Payload.arrPayload(3, allocator);
+    try list.setArrElement(0, try Payload.strToPayload("a", allocator));
+    try list.setArrElement(1, try Payload.strToPayload("bb", allocator));
+    try list.setArrElement(2, try Payload.strToPayload("ccc", allocator));
+    try original.mapPut("list", list);
+
+    try encoder.write(original);
+    const input = writer.buffered();
+
+    var decoder = msgpack.SliceDecoder{ .input = input };
+    const decoded = try decoder.read(allocator);
+    defer decoded.freeBorrowed(allocator);
+
+    const name = (try decoded.mapGet("name")).?;
+    try std.testing.expectEqualSlices(u8, "Alice", try name.asStr());
+    try expect(pointsInto(input, try name.asStr()));
+
+    const blob = (try decoded.mapGet("blob")).?;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, try blob.asBin());
+    try expect(pointsInto(input, try blob.asBin()));
+
+    const ext = (try decoded.mapGet("ext")).?;
+    try std.testing.expectEqual(@as(i8, 7), ext.ext.type);
+    try std.testing.expectEqualSlices(u8, &.{ 9, 8 }, ext.ext.data);
+    try expect(pointsInto(input, ext.ext.data));
+
+    const ts = (try decoded.mapGet("ts")).?;
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), ts.timestamp.seconds);
+    try std.testing.expectEqual(@as(u32, 123), ts.timestamp.nanoseconds);
+
+    const ts96 = (try decoded.mapGet("ts96")).?;
+    try std.testing.expectEqual(@as(i64, -1), ts96.timestamp.seconds);
+    try std.testing.expectEqual(@as(u32, 500), ts96.timestamp.nanoseconds);
+
+    const list_payload = (try decoded.mapGet("list")).?;
+    try std.testing.expectEqual(@as(usize, 3), try list_payload.getArrLen());
+    const expected = [_][]const u8{ "a", "bb", "ccc" };
+    for (expected, 0..) |want, i| {
+        const item = try list_payload.getArrElement(i);
+        try std.testing.expectEqualSlices(u8, want, try item.asStr());
+        try expect(pointsInto(input, try item.asStr()));
+    }
+}
+
+test "borrowed decode: sequential reads advance through one input" {
+    const input = "\xa1a\xa1b";
+
+    var decoder = msgpack.SliceDecoder{ .input = input };
+    const first = try decoder.read(allocator);
+    defer first.freeBorrowed(allocator);
+    try std.testing.expectEqualSlices(u8, "a", try first.asStr());
+
+    const second = try decoder.read(allocator);
+    defer second.freeBorrowed(allocator);
+    try std.testing.expectEqualSlices(u8, "b", try second.asStr());
+
+    try std.testing.expectEqual(input.len, decoder.pos);
+}
+
+test "borrowed decode: duplicate map keys release borrowed keys safely" {
+    // {"k": 1, "k": 2}: replacing the duplicate key must not free borrowed data.
+    const input = "\x82\xa1k\x01\xa1k\x02";
+
+    const decoded = try msgpack.decodeBorrowed(input, allocator);
+    defer decoded.freeBorrowed(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), decoded.map.count());
+    try std.testing.expectEqual(@as(u64, 2), (try decoded.mapGet("k")).?.uint);
+}
+
+test "borrowed decode: truncated input releases containers" {
+    const inputs = [_][]const u8{
+        "\x92\xa1a", // array of two, only the first string present
+        "\x81\xa1k", // map of one pair, value missing
+    };
+
+    for (inputs) |input| {
+        var decoder = msgpack.SliceDecoder{ .input = input };
+        try std.testing.expectError(msgpack.MsgPackError.LengthReading, decoder.read(allocator));
+    }
+}
+
+test "borrowed decode: parse limits still apply" {
+    const input = "\xa3abc";
+
+    var decoder = msgpack.SliceDecoder{ .input = input, .limits = .{ .max_string_length = 2 } };
+    try std.testing.expectError(msgpack.MsgPackError.StringTooLong, decoder.read(allocator));
+}
+
+test "borrowed decode: deepClone produces an owned copy" {
+    const input = "\x91\xa3abc"; // ["abc"]
+
+    const borrowed = try msgpack.decodeBorrowed(input, allocator);
+    defer borrowed.freeBorrowed(allocator);
+
+    const owned = try borrowed.deepClone(allocator);
+    defer owned.free(allocator);
+
+    const item = try owned.getArrElement(0);
+    try std.testing.expectEqualSlices(u8, "abc", try item.asStr());
+    try expect(!pointsInto(input, try item.asStr()));
+}
