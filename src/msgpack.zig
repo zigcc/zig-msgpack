@@ -156,6 +156,10 @@ pub const FixLimits = struct {
     pub const MAP_LEN_MAX: u8 = 15;
 };
 
+/// Maximum encoded length in bytes of one MessagePack scalar value
+/// (one marker byte plus at most eight payload bytes).
+pub const MAX_SCALAR_LEN: usize = 9;
+
 /// Integer type boundaries
 pub const IntBounds = struct {
     pub const UINT8_MAX: u64 = 0xff;
@@ -564,11 +568,98 @@ pub const EXT = struct {
             .data = data,
         };
     }
+
+    /// Decode the ext body as exactly one MessagePack signed integer.
+    ///
+    /// The whole body must be consumed; trailing bytes and non-integer values
+    /// return an error. Unsigned values above `maxInt(i64)` are rejected.
+    pub fn decodeInt(self: EXT) !i64 {
+        var reader = std.Io.Reader.fixed(self.data);
+        const decoder: Decoder = .{ .reader = &reader };
+        const value = try decoder.readInt();
+        try ensureExtBodyConsumed(reader);
+        return value;
+    }
+
+    /// Decode the ext body as exactly one MessagePack unsigned integer.
+    ///
+    /// The whole body must be consumed; trailing bytes and negative or
+    /// non-integer values return an error.
+    pub fn decodeUint(self: EXT) !u64 {
+        var reader = std.Io.Reader.fixed(self.data);
+        const decoder: Decoder = .{ .reader = &reader };
+        const value = try decoder.readUint();
+        try ensureExtBodyConsumed(reader);
+        return value;
+    }
+
+    /// Decode the ext body as exactly one MessagePack bool.
+    pub fn decodeBool(self: EXT) !bool {
+        var reader = std.Io.Reader.fixed(self.data);
+        const decoder: Decoder = .{ .reader = &reader };
+        const value = try decoder.readBool();
+        try ensureExtBodyConsumed(reader);
+        return value;
+    }
+
+    /// Decode the ext body as exactly one MessagePack float.
+    pub fn decodeFloat(self: EXT) !f64 {
+        var reader = std.Io.Reader.fixed(self.data);
+        const decoder: Decoder = .{ .reader = &reader };
+        const value = try decoder.readFloat();
+        try ensureExtBodyConsumed(reader);
+        return value;
+    }
 };
+
+/// Reject trailing bytes when an ext body is expected to hold one value.
+fn ensureExtBodyConsumed(reader: std.Io.Reader) !void {
+    if (reader.seek != reader.end) return MsgPackError.InvalidType;
+}
 
 /// t is type, data is data
 pub inline fn wrapEXT(t: i8, data: []u8) EXT {
     return EXT.init(t, data);
+}
+
+/// Encode `value` as a MessagePack integer into `buffer` and return it as an
+/// EXT of type `t`.
+///
+/// `buffer` must be large enough for the encoded value (`MAX_SCALAR_LEN` bytes
+/// always suffices) and must outlive the returned EXT, which borrows the
+/// written slice.
+pub fn extFromInt(t: i8, value: i64, buffer: []u8) !EXT {
+    var writer = std.Io.Writer.fixed(buffer);
+    const encoder: Encoder = .{ .writer = &writer };
+    try encoder.writeInt(value);
+    return EXT.init(t, buffer[0..writer.end]);
+}
+
+/// Encode `value` as a MessagePack unsigned integer into `buffer` and return
+/// it as an EXT of type `t`. See `extFromInt` for the buffer contract.
+pub fn extFromUint(t: i8, value: u64, buffer: []u8) !EXT {
+    var writer = std.Io.Writer.fixed(buffer);
+    const encoder: Encoder = .{ .writer = &writer };
+    try encoder.writeUint(value);
+    return EXT.init(t, buffer[0..writer.end]);
+}
+
+/// Encode `value` as a MessagePack bool into `buffer` and return it as an EXT
+/// of type `t`. See `extFromInt` for the buffer contract.
+pub fn extFromBool(t: i8, value: bool, buffer: []u8) !EXT {
+    var writer = std.Io.Writer.fixed(buffer);
+    const encoder: Encoder = .{ .writer = &writer };
+    try encoder.writeBool(value);
+    return EXT.init(t, buffer[0..writer.end]);
+}
+
+/// Encode `value` as a MessagePack float into `buffer` and return it as an EXT
+/// of type `t`. See `extFromInt` for the buffer contract.
+pub fn extFromFloat(t: i8, value: f64, buffer: []u8) !EXT {
+    var writer = std.Io.Writer.fixed(buffer);
+    const encoder: Encoder = .{ .writer = &writer };
+    try encoder.writeFloat(value);
+    return EXT.init(t, buffer[0..writer.end]);
 }
 
 /// the Timestamp Type
@@ -1889,8 +1980,8 @@ fn EncoderCore(
             try self.writeTypeMarker(Markers.NIL);
         }
 
-        /// write bool
-        fn writeBool(self: Self, val: bool) !void {
+        /// Write one bool value.
+        pub fn writeBool(self: Self, val: bool) !void {
             if (val) {
                 try self.writeTypeMarker(Markers.TRUE);
             } else {
@@ -1988,8 +2079,8 @@ fn EncoderCore(
             try self.writeIntWithMarker(i64, .INT64, val);
         }
 
-        /// write uint
-        fn writeUint(self: Self, val: u64) !void {
+        /// Write one unsigned integer using the smallest lossless format.
+        pub fn writeUint(self: Self, val: u64) !void {
             if (val <= MAX_POSITIVE_FIXINT) {
                 try self.writePfixInt(@intCast(val));
             } else if (val <= MAX_UINT8) {
@@ -2003,8 +2094,8 @@ fn EncoderCore(
             }
         }
 
-        /// write int
-        fn writeInt(self: Self, val: i64) !void {
+        /// Write one signed integer using the smallest lossless format.
+        pub fn writeInt(self: Self, val: i64) !void {
             if (val >= 0) {
                 try self.writeUint(@intCast(val));
             } else if (val >= MIN_NEGATIVE_FIXINT) {
@@ -2047,8 +2138,8 @@ fn EncoderCore(
             try self.writeF64Value(val);
         }
 
-        /// write float
-        fn writeFloat(self: Self, val: f64) !void {
+        /// Write one float using the smallest lossless format.
+        pub fn writeFloat(self: Self, val: f64) !void {
             // A value should only be encoded as f32 if it can be
             // represented exactly without loss of precision.
             const val_f32: f32 = @floatCast(val);
@@ -2577,7 +2668,8 @@ fn DecoderCore(
             }
         }
 
-        fn readBool(self: Self) !bool {
+        /// Read one bool value.
+        pub fn readBool(self: Self) !bool {
             const marker = try self.readTypeMarker();
             return self.readBoolValue(marker);
         }
@@ -2720,6 +2812,18 @@ fn DecoderCore(
             }
         }
 
+        /// Read the next value as a signed integer.
+        pub fn readInt(self: Self) !i64 {
+            const marker_u8 = try self.readTypeMarkerU8();
+            return self.readIntValue(marker_u8);
+        }
+
+        /// Read the next value as an unsigned integer.
+        pub fn readUint(self: Self) !u64 {
+            const marker_u8 = try self.readTypeMarkerU8();
+            return self.readUintValue(marker_u8);
+        }
+
         inline fn readF32Value(self: Self) !f32 {
             // Use optimized read for u32
             var buffer: [4]u8 = undefined;
@@ -2755,6 +2859,12 @@ fn DecoderCore(
                 },
                 else => return MsgPackError.TypeMarkerReading,
             }
+        }
+
+        /// Read the next value as a float.
+        pub fn readFloat(self: Self) !f64 {
+            const marker = try self.readTypeMarker();
+            return self.readFloatValue(marker);
         }
 
         inline fn validateStrLength(self: Self, len: usize) !void {
@@ -3988,6 +4098,74 @@ pub fn PackWithLimits(
             return decoder.read(allocator);
         }
 
+        /// Write one bool value without allocating.
+        pub fn writeBool(self: Self, value: bool) !void {
+            const encoder = EncoderCore(WriteContext, WriteError, writeFn){
+                .write_context = self.write_context,
+            };
+            return encoder.writeBool(value);
+        }
+
+        /// Write one signed integer using the smallest lossless format.
+        pub fn writeInt(self: Self, value: i64) !void {
+            const encoder = EncoderCore(WriteContext, WriteError, writeFn){
+                .write_context = self.write_context,
+            };
+            return encoder.writeInt(value);
+        }
+
+        /// Write one unsigned integer using the smallest lossless format.
+        pub fn writeUint(self: Self, value: u64) !void {
+            const encoder = EncoderCore(WriteContext, WriteError, writeFn){
+                .write_context = self.write_context,
+            };
+            return encoder.writeUint(value);
+        }
+
+        /// Write one float using the smallest lossless format.
+        pub fn writeFloat(self: Self, value: f64) !void {
+            const encoder = EncoderCore(WriteContext, WriteError, writeFn){
+                .write_context = self.write_context,
+            };
+            return encoder.writeFloat(value);
+        }
+
+        /// Read the next value as a bool without allocating.
+        pub fn readBool(self: Self) !bool {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.readBool();
+        }
+
+        /// Read the next value as a signed integer without allocating.
+        pub fn readInt(self: Self) !i64 {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.readInt();
+        }
+
+        /// Read the next value as an unsigned integer without allocating.
+        pub fn readUint(self: Self) !u64 {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.readUint();
+        }
+
+        /// Read the next value as a float without allocating.
+        pub fn readFloat(self: Self) !f64 {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.readFloat();
+        }
+
         /// Typed encoding without building an intermediate `Payload`.
         pub fn writeValue(self: Self, value: anytype) !void {
             const encoder = EncoderCore(WriteContext, WriteError, writeFn){
@@ -4111,6 +4289,38 @@ pub const Encoder = struct {
         return encoder.writeValueWithOptions(value, options);
     }
 
+    /// Write one bool value without allocating.
+    pub fn writeBool(self: Encoder, value: bool) !void {
+        const encoder = EncoderCore(*std.Io.Writer, std.Io.Writer.Error, writeAll){
+            .write_context = self.writer,
+        };
+        return encoder.writeBool(value);
+    }
+
+    /// Write one signed integer using the smallest lossless format.
+    pub fn writeInt(self: Encoder, value: i64) !void {
+        const encoder = EncoderCore(*std.Io.Writer, std.Io.Writer.Error, writeAll){
+            .write_context = self.writer,
+        };
+        return encoder.writeInt(value);
+    }
+
+    /// Write one unsigned integer using the smallest lossless format.
+    pub fn writeUint(self: Encoder, value: u64) !void {
+        const encoder = EncoderCore(*std.Io.Writer, std.Io.Writer.Error, writeAll){
+            .write_context = self.writer,
+        };
+        return encoder.writeUint(value);
+    }
+
+    /// Write one float using the smallest lossless format.
+    pub fn writeFloat(self: Encoder, value: f64) !void {
+        const encoder = EncoderCore(*std.Io.Writer, std.Io.Writer.Error, writeAll){
+            .write_context = self.writer,
+        };
+        return encoder.writeFloat(value);
+    }
+
     fn writeAll(writer: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!usize {
         try writer.writeAll(bytes);
         return bytes.len;
@@ -4149,6 +4359,42 @@ pub const Decoder = struct {
             .parse_limits = self.limits,
         };
         return decoder.read(allocator);
+    }
+
+    /// Read the next value as a signed integer without allocating.
+    pub fn readInt(self: Decoder) !i64 {
+        const decoder = DecoderCore(*std.Io.Reader, std.Io.Reader.Error, readAll){
+            .read_context = self.reader,
+            .parse_limits = self.limits,
+        };
+        return decoder.readInt();
+    }
+
+    /// Read the next value as an unsigned integer without allocating.
+    pub fn readUint(self: Decoder) !u64 {
+        const decoder = DecoderCore(*std.Io.Reader, std.Io.Reader.Error, readAll){
+            .read_context = self.reader,
+            .parse_limits = self.limits,
+        };
+        return decoder.readUint();
+    }
+
+    /// Read the next value as a bool without allocating.
+    pub fn readBool(self: Decoder) !bool {
+        const decoder = DecoderCore(*std.Io.Reader, std.Io.Reader.Error, readAll){
+            .read_context = self.reader,
+            .parse_limits = self.limits,
+        };
+        return decoder.readBool();
+    }
+
+    /// Read the next value as a float without allocating.
+    pub fn readFloat(self: Decoder) !f64 {
+        const decoder = DecoderCore(*std.Io.Reader, std.Io.Reader.Error, readAll){
+            .read_context = self.reader,
+            .parse_limits = self.limits,
+        };
+        return decoder.readFloat();
     }
 
     /// Typed decoding: read one value of type `T`.
@@ -4251,6 +4497,46 @@ pub const PackerIO = struct {
     /// Decode one owned payload; release it with `payload.free(allocator)`.
     pub fn read(self: *PackerIO, allocator: Allocator) !Payload {
         return self.packer.read(allocator);
+    }
+
+    /// Write one bool value without allocating.
+    pub fn writeBool(self: *PackerIO, value: bool) !void {
+        return self.packer.writeBool(value);
+    }
+
+    /// Write one signed integer using the smallest lossless format.
+    pub fn writeInt(self: *PackerIO, value: i64) !void {
+        return self.packer.writeInt(value);
+    }
+
+    /// Write one unsigned integer using the smallest lossless format.
+    pub fn writeUint(self: *PackerIO, value: u64) !void {
+        return self.packer.writeUint(value);
+    }
+
+    /// Write one float using the smallest lossless format.
+    pub fn writeFloat(self: *PackerIO, value: f64) !void {
+        return self.packer.writeFloat(value);
+    }
+
+    /// Read the next value as a bool without allocating.
+    pub fn readBool(self: *PackerIO) !bool {
+        return self.packer.readBool();
+    }
+
+    /// Read the next value as a signed integer without allocating.
+    pub fn readInt(self: *PackerIO) !i64 {
+        return self.packer.readInt();
+    }
+
+    /// Read the next value as an unsigned integer without allocating.
+    pub fn readUint(self: *PackerIO) !u64 {
+        return self.packer.readUint();
+    }
+
+    /// Read the next value as a float without allocating.
+    pub fn readFloat(self: *PackerIO) !f64 {
+        return self.packer.readFloat();
     }
 
     /// Typed encoding without building an intermediate `Payload`.

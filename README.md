@@ -217,6 +217,36 @@ const Id = struct {
 decoded values are not freed (like `std.json.parseFromSliceLeaky`), so pass an
 arena allocator or prefer `parseAs`.
 
+### Scalar Helpers and EXT Bodies
+
+Some protocols embed a MessagePack scalar inside another value, such as an
+integer inside an `EXT` body. `Encoder` and `Decoder` expose allocator-free
+helpers for reading and writing one scalar at a time:
+
+```zig
+var buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+var writer = std.Io.Writer.fixed(&buffer);
+const encoder: msgpack.Encoder = .{ .writer = &writer };
+try encoder.writeInt(-42); // also writeUint, writeBool, writeFloat
+
+var reader = std.Io.Reader.fixed(writer.buffered());
+const decoder: msgpack.Decoder = .{ .reader = &reader };
+const value = try decoder.readInt(); // also readUint, readBool, readFloat
+```
+
+`EXT` convenience wrappers build on the same helpers. Encoding writes into a
+caller-owned buffer; decoding requires the ext body to contain exactly one
+scalar:
+
+```zig
+var ext_buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+const ext = try msgpack.extFromInt(0, value, &ext_buffer);
+const decoded = try ext.decodeInt(); // decoded == value
+```
+
+`extFromUint`, `extFromBool`, `extFromFloat`, `EXT.decodeUint`,
+`EXT.decodeBool` and `EXT.decodeFloat` are also available.
+
 ### Combined Reader/Writer API
 
 Existing code can continue to use `PackerIO.init(reader, writer)`, or the equivalent
@@ -493,15 +523,16 @@ msgpack.MsgPackError.ExtDataTooLarge     // Extension payload too large
 
 ## API Overview
 
-- **`msgpack.Encoder`**: Borrows a `*std.Io.Writer`; `write(payload)` encodes without an allocator or implicit flush.
-- **`msgpack.Decoder`**: Borrows a `*std.Io.Reader`; `read(allocator)` decodes one owned payload with runtime `.limits`; omitted limits use the defaults.
+- **`msgpack.Encoder`**: Borrows a `*std.Io.Writer`; `write(payload)` encodes without an allocator or implicit flush; `writeInt` / `writeUint` / `writeBool` / `writeFloat` write one scalar.
+- **`msgpack.Decoder`**: Borrows a `*std.Io.Reader`; `read(allocator)` decodes one owned payload with runtime `.limits`; omitted limits use the defaults. `readInt` / `readUint` / `readBool` / `readFloat` decode one scalar without an allocator.
 - **`msgpack.PackerIO`**: Combined standard-I/O codec; existing `init(reader, writer)`, `write(payload)`, and `read(allocator)` APIs remain supported.
 - **`msgpack.packIO`**: Convenience constructor equivalent to `PackerIO.init`.
 - **`msgpack.Pack`**: Generic callback-based encoder/decoder with default parsing limits.
 - **`msgpack.PackWithLimits`**: Generic callback-based encoder/decoder with compile-time parsing limits.
 - **`msgpack.Payload`**: A union that represents any MessagePack type. It provides methods for creating and interacting with different data types (e.g., `mapPayload`, `strToPayload`, `mapGet`).
+- **`msgpack.EXT`**: Extension value; `decodeInt` / `decodeUint` / `decodeBool` / `decodeFloat` read a scalar body, and `extFromInt` / `extFromUint` / `extFromBool` / `extFromFloat` encode one into a caller-owned buffer.
 - **`msgpack.ParseLimits`**: Configuration struct for parser safety limits.
-- **Constant Structures**: `FixLimits`, `IntBounds`, `FixExtLen`, `TimestampExt`, `MarkerBase` - organized constants for better code clarity.
+- **Constant Structures**: `FixLimits`, `IntBounds`, `FixExtLen`, `TimestampExt`, `MarkerBase` - organized constants for better code clarity; `MAX_SCALAR_LEN` is the maximum encoded size of one scalar.
 
 ### Type Conversion Methods
 
