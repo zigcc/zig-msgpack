@@ -6292,3 +6292,134 @@ test "typed API: empty containers" {
     defer parsed_map.deinit();
     try std.testing.expectEqual(@as(usize, 0), parsed_map.value.count());
 }
+
+test "typed API: decoded maps can allocate after parseAs returns" {
+    var source = std.StringHashMap(u32).init(allocator);
+    defer source.deinit();
+    try source.put("a", 1);
+
+    var parsed = try typedRoundTrip(std.StringHashMap(u32), source);
+    defer parsed.deinit();
+
+    // The map's allocator must still point at the live arena in Parsed.
+    try parsed.value.put("b", 2);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.get("b").?);
+}
+
+test "typed API: f128 values that lose precision are rejected" {
+    var buffer: [32]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const encoder = msgpack.Encoder{ .writer = &writer };
+
+    const lossy: f128 = 1.0 + 0x1p-80;
+    try std.testing.expectError(msgpack.MsgPackError.InputValueTooLarge, encoder.writeValue(lossy));
+
+    var exact_buffer: [32]u8 = undefined;
+    var exact_writer = std.Io.Writer.fixed(&exact_buffer);
+    try (msgpack.Encoder{ .writer = &exact_writer }).writeValue(@as(f128, 1.5));
+    try std.testing.expect(exact_writer.buffered().len > 0);
+}
+
+test "typed API: invalid timestamp nanoseconds are rejected" {
+    // fixext8, type -1, nanoseconds field = 1_000_000_000 (out of range).
+    const timestamp_data: u64 = (@as(u64, 1_000_000_000) << 34) | 1;
+    var bytes: [10]u8 = .{ 0xd7, 0xff, 0, 0, 0, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u64, bytes[2..10], timestamp_data, .big);
+
+    var reader = std.Io.Reader.fixed(&bytes);
+    const decoder = msgpack.Decoder{ .reader = &reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.readAs(msgpack.Timestamp, allocator));
+}
+
+test "typed API: wide integers keep the uint64 range" {
+    const wide: i128 = 1 << 63;
+    var parsed = try typedRoundTrip(i128, wide);
+    defer parsed.deinit();
+    try std.testing.expectEqual(wide, parsed.value);
+
+    var buffer: [16]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try typedEncode(&writer, @as(u64, 1 << 63));
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.readAs(i64, allocator));
+}
+
+test "typed API: wide enum tags round-trip" {
+    const WideEnum = enum(u64) { high = 0x8000_0000_0000_0000 };
+    var parsed = try typedRoundTrip(WideEnum, .high);
+    defer parsed.deinit();
+    try std.testing.expectEqual(WideEnum.high, parsed.value);
+}
+
+test "typed API: error unions decode their success payload" {
+    const Fallible = error{Failed}!u8;
+    var parsed = try typedRoundTrip(Fallible, @as(Fallible, 7));
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, 7), try parsed.value);
+}
+
+test "typed API: plain byte-array pointers round-trip as arrays" {
+    const data = [_]u8{ 1, 2, 3 };
+    const ptr: *const [3]u8 = &data;
+
+    var parsed = try typedRoundTrip(*const [3]u8, ptr);
+    defer parsed.deinit();
+    try std.testing.expectEqualSlices(u8, &data, parsed.value);
+}
+
+test "typed API: duplicate struct fields are rejected" {
+    const bytes = [_]u8{ 0x82, 0xa1, 'x', 0x01, 0xa1, 'x', 0x02 };
+    var reader = std.Io.Reader.fixed(&bytes);
+    const decoder = msgpack.Decoder{ .reader = &reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.readAs(TypedPoint, allocator));
+}
+
+test "typed API: duplicate map keys are rejected" {
+    const bytes = [_]u8{ 0x82, 0xa1, 'a', 0x01, 0xa1, 'a', 0x02 };
+    var reader = std.Io.Reader.fixed(&bytes);
+    const decoder = msgpack.Decoder{ .reader = &reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.parseAs(std.StringHashMap(u32), allocator));
+}
+
+test "typed API: depth limit matches the dynamic decoder" {
+    const bytes = [_]u8{ 0x91, 0x91, 0x01 };
+
+    var dynamic_reader = std.Io.Reader.fixed(&bytes);
+    const dynamic_decoder = msgpack.Decoder{ .reader = &dynamic_reader, .limits = .{ .max_depth = 2 } };
+    try std.testing.expectError(msgpack.MsgPackError.MaxDepthExceeded, dynamic_decoder.read(allocator));
+
+    var typed_reader = std.Io.Reader.fixed(&bytes);
+    const typed_decoder = msgpack.Decoder{ .reader = &typed_reader, .limits = .{ .max_depth = 2 } };
+    try std.testing.expectError(msgpack.MsgPackError.MaxDepthExceeded, typed_decoder.readAs([1][1]u8, allocator));
+}
+
+test "typed API: Payload fields respect the depth budget" {
+    const Mixed = struct { extra: msgpack.Payload };
+
+    var array = try msgpack.Payload.arrPayload(1, allocator);
+    defer array.free(allocator);
+    try array.setArrElement(0, msgpack.Payload.uintToPayload(1));
+
+    const value = Mixed{ .extra = array };
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try typedEncode(&writer, value);
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader, .limits = .{ .max_depth = 2 } };
+    try std.testing.expectError(msgpack.MsgPackError.MaxDepthExceeded, decoder.parseAs(Mixed, allocator));
+}
+
+test "typed API: enum wire format" {
+    var int_buffer: [8]u8 = undefined;
+    var int_writer = std.Io.Writer.fixed(&int_buffer);
+    try typedEncode(&int_writer, TypedColor.blue);
+    try std.testing.expectEqualSlices(u8, &.{0x07}, int_writer.buffered());
+
+    var str_buffer: [16]u8 = undefined;
+    var str_writer = std.Io.Writer.fixed(&str_buffer);
+    try typedEncodeWithOptions(&str_writer, TypedColor.green, .{ .enum_as_string = true });
+    try std.testing.expectEqualSlices(u8, &.{ 0xa5, 'g', 'r', 'e', 'e', 'n' }, str_writer.buffered());
+}

@@ -890,7 +890,11 @@ fn buildBenchRecordPayload(allocator: std.mem.Allocator) !Payload {
     errdefer map.free(allocator);
 
     try map.mapPut("id", Payload.uintToPayload(bench_record.id));
-    try map.mapPut("name", try Payload.strToPayload(bench_record.name, allocator));
+    {
+        const name = try Payload.strToPayload(bench_record.name, allocator);
+        errdefer name.free(allocator);
+        try map.mapPut("name", name);
+    }
     try map.mapPut("active", Payload.boolToPayload(bench_record.active));
     try map.mapPut("score", Payload.floatToPayload(bench_record.score));
 
