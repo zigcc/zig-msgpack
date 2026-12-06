@@ -866,6 +866,118 @@ fn benchMixedTypesRead(allocator: std.mem.Allocator) !void {
 }
 
 // ============================================================================
+// Typed API Benchmarks (writeValue / parseAs)
+// ============================================================================
+
+const BenchRecord = struct {
+    id: u64,
+    name: []const u8,
+    active: bool,
+    score: f64,
+    tags: []const []const u8,
+};
+
+const bench_record = BenchRecord{
+    .id = 42,
+    .name = "benchmark-user",
+    .active = true,
+    .score = 3.14159,
+    .tags = &.{ "alpha", "beta", "gamma" },
+};
+
+fn buildBenchRecordPayload(allocator: std.mem.Allocator) !Payload {
+    var map = Payload.mapPayload(allocator);
+    errdefer map.free(allocator);
+
+    try map.mapPut("id", Payload.uintToPayload(bench_record.id));
+    try map.mapPut("name", try Payload.strToPayload(bench_record.name, allocator));
+    try map.mapPut("active", Payload.boolToPayload(bench_record.active));
+    try map.mapPut("score", Payload.floatToPayload(bench_record.score));
+
+    var tags = try Payload.arrPayload(bench_record.tags.len, allocator);
+    errdefer tags.free(allocator);
+    for (bench_record.tags, 0..) |tag, i| {
+        try tags.setArrElement(i, try Payload.strToPayload(tag, allocator));
+    }
+    try map.mapPut("tags", tags);
+
+    return map;
+}
+
+fn benchPayloadStructWrite(allocator: std.mem.Allocator) !void {
+    var arr: [1024]u8 = undefined;
+    var write_buffer = fixedBufferStream(&arr);
+    var read_buffer = fixedBufferStream(&arr);
+    var p = pack.init(&write_buffer, &read_buffer);
+
+    const payload = try buildBenchRecordPayload(allocator);
+    defer payload.free(allocator);
+    try p.write(payload);
+}
+
+fn benchTypedStructWrite(allocator: std.mem.Allocator) !void {
+    _ = allocator;
+    var arr: [512]u8 = undefined;
+    var write_buffer = fixedBufferStream(&arr);
+    var read_buffer = fixedBufferStream(&arr);
+    var p = pack.init(&write_buffer, &read_buffer);
+
+    try p.writeValue(bench_record);
+}
+
+fn benchPayloadStructRead(allocator: std.mem.Allocator) !void {
+    const State = struct {
+        var initialized = false;
+        var buffer: [1024]u8 = @splat(0);
+        var len: usize = 0;
+    };
+
+    if (!State.initialized) {
+        var write_buffer = fixedBufferStream(State.buffer[0..]);
+        var read_buffer = fixedBufferStream(State.buffer[0..]);
+        var p = pack.init(&write_buffer, &read_buffer);
+
+        const payload = try buildBenchRecordPayload(allocator);
+        defer payload.free(allocator);
+        try p.write(payload);
+
+        State.len = write_buffer.pos;
+        State.initialized = true;
+    }
+
+    var write_buffer = fixedBufferStream(State.buffer[0..]);
+    var read_buffer = fixedBufferStream(State.buffer[0..State.len]);
+    var p = pack.init(&write_buffer, &read_buffer);
+
+    const payload = try p.read(allocator);
+    defer payload.free(allocator);
+}
+
+fn benchTypedStructRead(allocator: std.mem.Allocator) !void {
+    const State = struct {
+        var initialized = false;
+        var buffer: [512]u8 = @splat(0);
+        var len: usize = 0;
+    };
+
+    if (!State.initialized) {
+        var write_buffer = fixedBufferStream(State.buffer[0..]);
+        var read_buffer = fixedBufferStream(State.buffer[0..]);
+        var p = pack.init(&write_buffer, &read_buffer);
+        try p.writeValue(bench_record);
+        State.len = write_buffer.pos;
+        State.initialized = true;
+    }
+
+    var write_buffer = fixedBufferStream(State.buffer[0..]);
+    var read_buffer = fixedBufferStream(State.buffer[0..State.len]);
+    var p = pack.init(&write_buffer, &read_buffer);
+
+    var parsed = try p.parseAs(BenchRecord, allocator);
+    parsed.deinit();
+}
+
+// ============================================================================
 // Main Benchmark Runner
 // ============================================================================
 
@@ -951,6 +1063,15 @@ fn runBenchmarks() !void {
     try benchmark("Nested Structure Read", 50000, benchNestedStructureRead);
     try benchmark("Mixed Types Write", 50000, benchMixedTypesWrite);
     try benchmark("Mixed Types Read", 50000, benchMixedTypesRead);
+    std.debug.print("\n", .{});
+
+    // Typed API
+    std.debug.print("Typed API vs Payload:\n", .{});
+    std.debug.print(minus_str ++ "\n", .{});
+    try benchmark("Payload Struct Write", 200000, benchPayloadStructWrite);
+    try benchmark("Typed Struct Write", 200000, benchTypedStructWrite);
+    try benchmark("Payload Struct Read", 200000, benchPayloadStructRead);
+    try benchmark("Typed Struct Read", 200000, benchTypedStructRead);
     std.debug.print("\n", .{});
 
     std.debug.print(equal_str ++ "\n", .{});
