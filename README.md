@@ -148,6 +148,24 @@ fn readLimited(
 }
 ```
 
+### Zero-copy Decoding
+
+`SliceDecoder` decodes from an in-memory buffer without copying `str`, `bin`
+or `ext` bodies: they become slices into the input, and only arrays and maps
+are allocated. The payload is valid only while the input buffer is valid and
+must be released with `Payload.freeBorrowed`:
+
+```zig
+var decoder = msgpack.SliceDecoder{ .input = encoded };
+const payload = try decoder.read(allocator);
+defer payload.freeBorrowed(allocator);
+```
+
+`msgpack.decodeBorrowed(encoded, allocator)` is the one-shot form. `bin` and
+`ext` values are still `[]u8` for API compatibility but must be treated as
+read-only. Use `Payload.deepClone` when the data must outlive the input, and
+note that typed decoding (`readAs`) remains owned-only.
+
 ### Typed Encoding and Decoding
 
 `Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs` serialize Zig values
