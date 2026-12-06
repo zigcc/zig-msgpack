@@ -5859,3 +5859,436 @@ test "write: short multi-byte writeFn return triggers LengthWriting (writeData p
     const result = p.write(msgpack.Payload.uintToPayload(0x12345678));
     try std.testing.expectError(msgpack.MsgPackError.LengthWriting, result);
 }
+
+// ============================================================================
+// Typed API: writeValue / readAs / parseAs
+// ============================================================================
+
+const TypedPoint = struct { x: i32, y: i32 };
+
+const TypedUser = struct {
+    id: u64,
+    name: []const u8,
+    active: bool,
+    score: ?f64,
+    tags: []const []const u8,
+    point: TypedPoint,
+};
+
+const TypedTuple = struct { u32, []const u8, bool };
+
+const TypedColor = enum(u8) { red = 1, green = 2, blue = 7 };
+
+const TypedShape = union(enum) {
+    circle: f64,
+    square: void,
+    rect: struct { w: f64, h: f64 },
+};
+
+const HookedValue = struct {
+    value: u32,
+    label: []const u8,
+
+    pub fn msgpackWrite(self: HookedValue, w: anytype) !void {
+        try w.writeArrayHeader(2);
+        try w.writeValue(self.value);
+        try w.writeStringValue(self.label);
+    }
+
+    pub fn msgpackRead(r: anytype, allocator_: std.mem.Allocator) !HookedValue {
+        const len = try r.readArrayHeader();
+        if (len != 2) return error.InvalidType;
+        const value = try r.readAs(u32, allocator_);
+        const label = try r.readString(allocator_);
+        return .{ .value = value, .label = label };
+    }
+};
+
+fn typedEncode(writer: *std.Io.Writer, value: anytype) !void {
+    const encoder = msgpack.Encoder{ .writer = writer };
+    try encoder.writeValue(value);
+}
+
+fn typedEncodeWithOptions(writer: *std.Io.Writer, value: anytype, comptime options: msgpack.ValueOptions) !void {
+    const encoder = msgpack.Encoder{ .writer = writer };
+    try encoder.writeValueWithOptions(value, options);
+}
+
+fn typedRoundTripWithOptions(
+    comptime T: type,
+    value: T,
+    comptime options: msgpack.ValueOptions,
+    limits: msgpack.ParseLimits,
+) !msgpack.Parsed(T) {
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try typedEncodeWithOptions(&writer, value, options);
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader, .limits = limits };
+    return decoder.parseAs(T, std.testing.allocator);
+}
+
+fn typedRoundTrip(comptime T: type, value: T) !msgpack.Parsed(T) {
+    return typedRoundTripWithOptions(T, value, .{}, .{});
+}
+
+fn expectTypedWireEqualsPayload(value: anytype, payload: msgpack.Payload) !void {
+    var typed_buffer: [512]u8 = undefined;
+    var payload_buffer: [512]u8 = undefined;
+    var typed_writer = std.Io.Writer.fixed(&typed_buffer);
+    var payload_writer = std.Io.Writer.fixed(&payload_buffer);
+
+    try typedEncode(&typed_writer, value);
+    try (msgpack.Encoder{ .writer = &payload_writer }).write(payload);
+
+    try std.testing.expectEqualSlices(u8, payload_writer.buffered(), typed_writer.buffered());
+}
+
+test "typed API: scalar wire format matches Payload encoding" {
+    try expectTypedWireEqualsPayload(@as(u8, 0), msgpack.Payload.uintToPayload(0));
+    try expectTypedWireEqualsPayload(@as(u8, 127), msgpack.Payload.uintToPayload(127));
+    try expectTypedWireEqualsPayload(@as(u16, 128), msgpack.Payload.uintToPayload(128));
+    try expectTypedWireEqualsPayload(@as(i32, -1), msgpack.Payload.intToPayload(-1));
+    try expectTypedWireEqualsPayload(@as(i32, -33), msgpack.Payload.intToPayload(-33));
+    try expectTypedWireEqualsPayload(@as(u64, std.math.maxInt(u64)), msgpack.Payload.uintToPayload(std.math.maxInt(u64)));
+    try expectTypedWireEqualsPayload(@as(i64, std.math.minInt(i64)), msgpack.Payload.intToPayload(std.math.minInt(i64)));
+    try expectTypedWireEqualsPayload(true, msgpack.Payload.boolToPayload(true));
+    try expectTypedWireEqualsPayload(false, msgpack.Payload.boolToPayload(false));
+    try expectTypedWireEqualsPayload({}, msgpack.Payload.nilToPayload());
+    try expectTypedWireEqualsPayload(@as(?u8, null), msgpack.Payload.nilToPayload());
+    try expectTypedWireEqualsPayload(@as(?u8, 9), msgpack.Payload.uintToPayload(9));
+    try expectTypedWireEqualsPayload(@as(f64, 3.5), msgpack.Payload.floatToPayload(3.5));
+}
+
+test "typed API: string wire format matches Payload encoding" {
+    const text = "hello typed";
+    var typed_buffer: [128]u8 = undefined;
+    var payload_buffer: [128]u8 = undefined;
+    var typed_writer = std.Io.Writer.fixed(&typed_buffer);
+    var payload_writer = std.Io.Writer.fixed(&payload_buffer);
+
+    try typedEncode(&typed_writer, text);
+    const payload = try msgpack.Payload.strToPayload(text, allocator);
+    defer payload.free(allocator);
+    try (msgpack.Encoder{ .writer = &payload_writer }).write(payload);
+
+    try std.testing.expectEqualSlices(u8, payload_writer.buffered(), typed_writer.buffered());
+}
+
+test "typed API: nested struct round-trip" {
+    const user = TypedUser{
+        .id = 42,
+        .name = "Alice",
+        .active = true,
+        .score = 1.25,
+        .tags = &.{ "zig", "msgpack" },
+        .point = .{ .x = -3, .y = 9 },
+    };
+
+    var parsed = try typedRoundTrip(TypedUser, user);
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(user.id, parsed.value.id);
+    try std.testing.expectEqualStrings(user.name, parsed.value.name);
+    try std.testing.expectEqual(user.active, parsed.value.active);
+    try std.testing.expectEqual(user.score, parsed.value.score);
+    try std.testing.expectEqual(user.tags.len, parsed.value.tags.len);
+    for (user.tags, parsed.value.tags) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    try std.testing.expectEqual(user.point.x, parsed.value.point.x);
+    try std.testing.expectEqual(user.point.y, parsed.value.point.y);
+}
+
+test "typed API: tuple round-trip" {
+    const value: TypedTuple = .{ 5, "hi", true };
+    var parsed = try typedRoundTrip(TypedTuple, value);
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(value[0], parsed.value[0]);
+    try std.testing.expectEqualStrings(value[1], parsed.value[1]);
+    try std.testing.expectEqual(value[2], parsed.value[2]);
+}
+
+test "typed API: enums encode as tag or name" {
+    var parsed_int = try typedRoundTrip(TypedColor, .blue);
+    defer parsed_int.deinit();
+    try std.testing.expectEqual(TypedColor.blue, parsed_int.value);
+
+    var parsed_str = try typedRoundTripWithOptions(TypedColor, .green, .{ .enum_as_string = true }, .{});
+    defer parsed_str.deinit();
+    try std.testing.expectEqual(TypedColor.green, parsed_str.value);
+}
+
+test "typed API: tagged union round-trip" {
+    var circle = try typedRoundTrip(TypedShape, .{ .circle = 2.5 });
+    defer circle.deinit();
+    try std.testing.expectEqual(@as(f64, 2.5), circle.value.circle);
+
+    var square = try typedRoundTrip(TypedShape, .{ .square = {} });
+    defer square.deinit();
+    try std.testing.expect(square.value == .square);
+
+    var rect = try typedRoundTrip(TypedShape, .{ .rect = .{ .w = 2, .h = 3 } });
+    defer rect.deinit();
+    try std.testing.expectEqual(@as(f64, 2), rect.value.rect.w);
+    try std.testing.expectEqual(@as(f64, 3), rect.value.rect.h);
+}
+
+test "typed API: hash map round-trip" {
+    var map = std.StringHashMap(u32).init(allocator);
+    defer map.deinit();
+    try map.put("one", 1);
+    try map.put("two", 2);
+
+    var parsed = try typedRoundTrip(std.StringHashMap(u32), map);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 1), parsed.value.get("one").?);
+    try std.testing.expectEqual(@as(u32, 2), parsed.value.get("two").?);
+
+    var auto_map = std.AutoHashMap(i32, []const u8).init(allocator);
+    defer auto_map.deinit();
+    try auto_map.put(-5, "neg");
+    try auto_map.put(9, "pos");
+
+    var parsed_auto = try typedRoundTrip(std.AutoHashMap(i32, []const u8), auto_map);
+    defer parsed_auto.deinit();
+    try std.testing.expectEqualStrings("neg", parsed_auto.value.get(-5).?);
+    try std.testing.expectEqualStrings("pos", parsed_auto.value.get(9).?);
+
+    var unmanaged: std.AutoHashMapUnmanaged(u8, u16) = .{};
+    defer unmanaged.deinit(allocator);
+    try unmanaged.put(allocator, 3, 300);
+
+    var parsed_unmanaged = try typedRoundTrip(std.AutoHashMapUnmanaged(u8, u16), unmanaged);
+    defer parsed_unmanaged.deinit();
+    try std.testing.expectEqual(@as(u16, 300), parsed_unmanaged.value.get(3).?);
+}
+
+test "typed API: custom msgpackWrite/msgpackRead hooks" {
+    const value = HookedValue{ .value = 7, .label = "hook" };
+    var parsed = try typedRoundTrip(HookedValue, value);
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(value.value, parsed.value.value);
+    try std.testing.expectEqualStrings(value.label, parsed.value.label);
+}
+
+test "typed API: wrapper types round-trip" {
+    var raw = [_]u8{ 1, 2, 3 };
+
+    var bin_parsed = try typedRoundTrip(msgpack.Bin, msgpack.Bin.init(&raw));
+    defer bin_parsed.deinit();
+    try std.testing.expectEqualSlices(u8, &raw, bin_parsed.value.bin);
+
+    var ext_parsed = try typedRoundTrip(msgpack.EXT, msgpack.EXT.init(42, &raw));
+    defer ext_parsed.deinit();
+    try std.testing.expectEqual(@as(i8, 42), ext_parsed.value.type);
+    try std.testing.expectEqualSlices(u8, &raw, ext_parsed.value.data);
+
+    const ts = msgpack.Timestamp.new(1_700_000_000, 123);
+    var ts_parsed = try typedRoundTrip(msgpack.Timestamp, ts);
+    defer ts_parsed.deinit();
+    try std.testing.expectEqual(ts.seconds, ts_parsed.value.seconds);
+    try std.testing.expectEqual(ts.nanoseconds, ts_parsed.value.nanoseconds);
+
+    var str_parsed = try typedRoundTrip(msgpack.Str, msgpack.Str.init("wrapped"));
+    defer str_parsed.deinit();
+    try std.testing.expectEqualStrings("wrapped", str_parsed.value.str);
+}
+
+test "typed API: struct_as_map option" {
+    const value = TypedPoint{ .x = 1, .y = 2 };
+
+    var map_buffer: [32]u8 = undefined;
+    var map_writer = std.Io.Writer.fixed(&map_buffer);
+    try typedEncode(&map_writer, value);
+    try std.testing.expectEqualSlices(u8, &.{ 0x82, 0xa1, 'x', 0x01, 0xa1, 'y', 0x02 }, map_writer.buffered());
+
+    var arr_buffer: [32]u8 = undefined;
+    var arr_writer = std.Io.Writer.fixed(&arr_buffer);
+    try typedEncodeWithOptions(&arr_writer, value, .{ .struct_as_map = false });
+    try std.testing.expectEqualSlices(u8, &.{ 0x92, 0x01, 0x02 }, arr_writer.buffered());
+
+    var parsed = try typedRoundTripWithOptions(TypedPoint, value, .{ .struct_as_map = false }, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(value.x, parsed.value.x);
+    try std.testing.expectEqual(value.y, parsed.value.y);
+}
+
+test "typed API: unknown fields are skipped and defaults applied" {
+    const OnlyX = struct { x: i32 };
+    const WithDefault = struct { x: i32, y: i32 = 99 };
+
+    // Unknown field `y` is skipped when decoding into OnlyX.
+    var point_buffer: [64]u8 = undefined;
+    var point_writer = std.Io.Writer.fixed(&point_buffer);
+    try typedEncode(&point_writer, TypedPoint{ .x = 1, .y = 2 });
+
+    var point_reader = std.Io.Reader.fixed(point_writer.buffered());
+    const point_decoder = msgpack.Decoder{ .reader = &point_reader };
+    const only_x = try point_decoder.readAs(OnlyX, allocator);
+    try std.testing.expectEqual(@as(i32, 1), only_x.x);
+
+    // Missing field `y` falls back to its default value.
+    var only_x_buffer: [64]u8 = undefined;
+    var only_x_writer = std.Io.Writer.fixed(&only_x_buffer);
+    try typedEncode(&only_x_writer, OnlyX{ .x = 5 });
+
+    var default_reader = std.Io.Reader.fixed(only_x_writer.buffered());
+    const default_decoder = msgpack.Decoder{ .reader = &default_reader };
+    const with_default = try default_decoder.readAs(WithDefault, allocator);
+    try std.testing.expectEqual(@as(i32, 5), with_default.x);
+    try std.testing.expectEqual(@as(i32, 99), with_default.y);
+
+    // Missing field without a default is an error.
+    var missing_reader = std.Io.Reader.fixed(only_x_writer.buffered());
+    const missing_decoder = msgpack.Decoder{ .reader = &missing_reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, missing_decoder.readAs(TypedPoint, allocator));
+}
+
+test "typed API: struct fields are matched by name" {
+    const bytes = [_]u8{ 0x82, 0xa1, 'y', 0x02, 0xa1, 'x', 0x01 };
+    var reader = std.Io.Reader.fixed(&bytes);
+    const decoder = msgpack.Decoder{ .reader = &reader };
+
+    const point = try decoder.readAs(TypedPoint, allocator);
+    try std.testing.expectEqual(@as(i32, 1), point.x);
+    try std.testing.expectEqual(@as(i32, 2), point.y);
+}
+
+test "typed API: parse limits are enforced" {
+    // Array length.
+    {
+        var buffer: [64]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try typedEncode(&writer, [_]u32{ 1, 2, 3 });
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader, .limits = .{ .max_array_length = 2 } };
+        try std.testing.expectError(msgpack.MsgPackError.ArrayTooLarge, decoder.parseAs([3]u32, allocator));
+    }
+
+    // String length.
+    {
+        var buffer: [64]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try typedEncode(&writer, "hello");
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader, .limits = .{ .max_string_length = 2 } };
+        try std.testing.expectError(msgpack.MsgPackError.StringTooLong, decoder.parseAs([]const u8, allocator));
+    }
+
+    // Nesting depth.
+    {
+        const DeepNode = struct { next: ?*@This() };
+        var nodes: [8]DeepNode = undefined;
+        for (0..nodes.len) |i| {
+            nodes[i] = .{ .next = if (i + 1 < nodes.len) &nodes[i + 1] else null };
+        }
+
+        var buffer: [256]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try typedEncode(&writer, nodes[0]);
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader, .limits = .{ .max_depth = 5 } };
+        try std.testing.expectError(msgpack.MsgPackError.MaxDepthExceeded, decoder.parseAs(DeepNode, allocator));
+    }
+}
+
+test "typed API: numeric conversion errors" {
+    var buffer: [32]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try typedEncode(&writer, @as(u64, 300));
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.readAs(u8, allocator));
+
+    var negative_buffer: [32]u8 = undefined;
+    var negative_writer = std.Io.Writer.fixed(&negative_buffer);
+    try typedEncode(&negative_writer, @as(i32, -1));
+
+    var negative_reader = std.Io.Reader.fixed(negative_writer.buffered());
+    const negative_decoder = msgpack.Decoder{ .reader = &negative_reader };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, negative_decoder.readAs(u32, allocator));
+}
+
+test "typed API: Payload fields inside typed values" {
+    const Mixed = struct { name: []const u8, extra: msgpack.Payload };
+    const value = Mixed{ .name = "mixed", .extra = msgpack.Payload.uintToPayload(9) };
+
+    var parsed = try typedRoundTrip(Mixed, value);
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("mixed", parsed.value.name);
+    try std.testing.expectEqual(@as(u64, 9), try parsed.value.extra.getUint());
+}
+
+test "typed API: sequential values share a stream" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try typedEncode(&writer, @as(u32, 7));
+    try typedEncode(&writer, "ok");
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader };
+
+    try std.testing.expectEqual(@as(u32, 7), try decoder.readAs(u32, allocator));
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("ok", try decoder.readAs([]const u8, arena.allocator()));
+}
+
+test "typed API: coexists with the Payload API" {
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const encoder = msgpack.Encoder{ .writer = &writer };
+    try encoder.write(msgpack.Payload.uintToPayload(1));
+    try encoder.writeValue(@as(u32, 2));
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader };
+
+    const first = try decoder.read(allocator);
+    defer first.free(allocator);
+    try std.testing.expectEqual(@as(u64, 1), try first.getUint());
+    try std.testing.expectEqual(@as(u32, 2), try decoder.readAs(u32, allocator));
+}
+
+test "typed API: PackerIO combined codec" {
+    var buffer: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var reader = std.Io.Reader.fixed(&.{});
+    var packer = msgpack.PackerIO.init(&reader, &writer);
+
+    try packer.writeValue(@as(u32, 11));
+
+    reader = std.Io.Reader.fixed(writer.buffered());
+    try std.testing.expectEqual(@as(u32, 11), try packer.readAs(u32, allocator));
+
+    reader = std.Io.Reader.fixed(writer.buffered());
+    var parsed = try packer.parseAs(u32, allocator);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 11), parsed.value);
+}
+
+test "typed API: empty containers" {
+    const Empty = struct {};
+    var parsed_empty = try typedRoundTrip(Empty, .{});
+    defer parsed_empty.deinit();
+
+    var parsed_slice = try typedRoundTrip([]const u32, &.{});
+    defer parsed_slice.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_slice.value.len);
+
+    var source_map = std.StringHashMap(u8).init(allocator);
+    defer source_map.deinit();
+    var parsed_map = try typedRoundTrip(std.StringHashMap(u8), source_map);
+    defer parsed_map.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_map.value.count());
+}

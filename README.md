@@ -148,6 +148,74 @@ fn readLimited(
 }
 ```
 
+### Typed Encoding and Decoding
+
+`Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs` serialize Zig values
+directly, without building an intermediate `Payload` tree. `parseAs` returns a
+`Parsed(T)` that owns an arena, so a single `deinit` releases the value and all
+nested allocations.
+
+```zig
+const User = struct {
+    id: u64,
+    name: []const u8,
+    tags: []const []const u8,
+    active: bool = true,
+};
+
+var buffer: [1024]u8 = undefined;
+var writer = std.Io.Writer.fixed(&buffer);
+const encoder: msgpack.Encoder = .{ .writer = &writer };
+try encoder.writeValue(User{ .id = 1, .name = "Alice", .tags = &.{ "admin", "dev" } });
+
+var reader = std.Io.Reader.fixed(writer.buffered());
+const decoder: msgpack.Decoder = .{ .reader = &reader };
+var parsed = try decoder.parseAs(User, allocator);
+defer parsed.deinit();
+std.debug.print("{s}\n", .{parsed.value.name});
+```
+
+Type mapping:
+
+- integers and floats use the smallest lossless MessagePack format;
+- `[]const u8` / `[]u8` encode as `str`; use `msgpack.Bin` for `bin`;
+- slices, arrays and vectors encode as arrays; tuples as arrays;
+- named structs encode as maps keyed by field name by default
+  (`ValueOptions.struct_as_map = false` switches to arrays);
+- enums encode as their integer tag
+  (`ValueOptions.enum_as_string = true` switches to names);
+- optionals use `nil`; tagged unions encode as a one-entry map
+  `{ "tag": payload }`;
+- `msgpack.Str`, `msgpack.Bin`, `msgpack.EXT`, `msgpack.Timestamp` and
+  `msgpack.Payload` are supported directly.
+
+Decoding accepts both map and array forms for structs, and both integer and
+string forms for enums. Unknown struct fields are skipped; missing fields use
+their default value or fail. `ParseLimits` (including `max_depth`) applies to
+typed decoding as well.
+
+Custom types can define their own encoding:
+
+```zig
+const Id = struct {
+    bytes: [16]u8,
+
+    pub fn msgpackWrite(self: Id, w: anytype) !void {
+        try w.writeBinaryValue(&self.bytes);
+    }
+
+    pub fn msgpackRead(r: anytype, allocator: std.mem.Allocator) !Id {
+        const bytes = try r.readBinary(allocator);
+        if (bytes.len != 16) return error.InvalidType;
+        return .{ .bytes = bytes[0..16].* };
+    }
+};
+```
+
+`readAs(T, allocator)` is the allocation-lean variant: on error, partially
+decoded values are not freed (like `std.json.parseFromSliceLeaky`), so pass an
+arena allocator or prefer `parseAs`.
+
 ### Combined Reader/Writer API
 
 Existing code can continue to use `PackerIO.init(reader, writer)`, or the equivalent

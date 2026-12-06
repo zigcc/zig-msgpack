@@ -145,6 +145,71 @@ fn readLimited(
 }
 ```
 
+### 类型化编解码
+
+`Encoder.writeValue` / `Decoder.readAs` / `Decoder.parseAs` 直接把 Zig 值序列化，
+不再构造中间 `Payload` 树。`parseAs` 返回的 `Parsed(T)` 内部持有 arena，调用一次
+`deinit` 即可释放值及其所有嵌套分配。
+
+```zig
+const User = struct {
+    id: u64,
+    name: []const u8,
+    tags: []const []const u8,
+    active: bool = true,
+};
+
+var buffer: [1024]u8 = undefined;
+var writer = std.Io.Writer.fixed(&buffer);
+const encoder: msgpack.Encoder = .{ .writer = &writer };
+try encoder.writeValue(User{ .id = 1, .name = "Alice", .tags = &.{ "admin", "dev" } });
+
+var reader = std.Io.Reader.fixed(writer.buffered());
+const decoder: msgpack.Decoder = .{ .reader = &reader };
+var parsed = try decoder.parseAs(User, allocator);
+defer parsed.deinit();
+std.debug.print("{s}\n", .{parsed.value.name});
+```
+
+类型映射：
+
+- 整数和浮点使用最小的无损 MessagePack 格式；
+- `[]const u8` / `[]u8` 编码为 `str`，需要 `bin` 时使用 `msgpack.Bin`；
+- 切片、数组、向量编码为 array，元组编码为 array；
+- 具名结构体默认编码为以字段名为 key 的 map
+  （`ValueOptions.struct_as_map = false` 可改为 array）；
+- 枚举默认编码为整数 tag
+  （`ValueOptions.enum_as_string = true` 可改为字符串名）；
+- optional 使用 `nil`；带标签 union 编码为单条目 map `{ "tag": payload }`；
+- 直接支持 `msgpack.Str`、`msgpack.Bin`、`msgpack.EXT`、`msgpack.Timestamp`
+  和 `msgpack.Payload`。
+
+解码时结构体同时接受 map 和 array 两种形式，枚举同时接受整数和字符串两种形式。
+未知结构体字段会被跳过；缺失字段使用默认值，没有默认值则报错。`ParseLimits`
+（包括 `max_depth`）同样作用于类型化解码。
+
+自定义类型可以声明自己的编解码：
+
+```zig
+const Id = struct {
+    bytes: [16]u8,
+
+    pub fn msgpackWrite(self: Id, w: anytype) !void {
+        try w.writeBinaryValue(&self.bytes);
+    }
+
+    pub fn msgpackRead(r: anytype, allocator: std.mem.Allocator) !Id {
+        const bytes = try r.readBinary(allocator);
+        if (bytes.len != 16) return error.InvalidType;
+        return .{ .bytes = bytes[0..16].* };
+    }
+};
+```
+
+`readAs(T, allocator)` 是更节省的变体：出错时不会释放已部分解码的值
+（与 `std.json.parseFromSliceLeaky` 类似），因此请传入 arena allocator 或优先
+使用 `parseAs`。
+
 ### 双向读写 API
 
 现有代码可以继续使用 `PackerIO.init(reader, writer)`，或等价的
