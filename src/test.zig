@@ -5689,6 +5689,165 @@ test "native IO: runtime depth limit stops before the nested body" {
     }
 }
 
+test "native IO: allocator-free scalar helpers round-trip" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const encoder = msgpack.Encoder{ .writer = &writer };
+
+    try encoder.writeInt(-123456789);
+    try encoder.writeUint(std.math.maxInt(u64));
+    try encoder.writeBool(true);
+    try encoder.writeFloat(1.5);
+
+    var reader = std.Io.Reader.fixed(writer.buffered());
+    const decoder = msgpack.Decoder{ .reader = &reader };
+
+    try std.testing.expectEqual(@as(i64, -123456789), try decoder.readInt());
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try decoder.readUint());
+    try std.testing.expectEqual(true, try decoder.readBool());
+    try std.testing.expectEqual(@as(f64, 1.5), try decoder.readFloat());
+}
+
+test "native IO: scalar helpers cover integer boundaries" {
+    const int_values = [_]i64{
+        std.math.minInt(i64), -2147483649, -32769,     -129,                 -33, -32, -1,
+        0,                    1,           127,        128,                  255, 256, 65535,
+        65536,                4294967295,  4294967296, std.math.maxInt(i64),
+    };
+    for (int_values) |value| {
+        var buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const encoder = msgpack.Encoder{ .writer = &writer };
+        try encoder.writeInt(value);
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader };
+        try std.testing.expectEqual(value, try decoder.readInt());
+        try std.testing.expectEqual(writer.end, reader.seek);
+    }
+
+    const uint_values = [_]u64{
+        0, 1, 127, 128, 255, 256, 65535, 65536, 4294967295, 4294967296, std.math.maxInt(u64),
+    };
+    for (uint_values) |value| {
+        var buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        const encoder = msgpack.Encoder{ .writer = &writer };
+        try encoder.writeUint(value);
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader };
+        try std.testing.expectEqual(value, try decoder.readUint());
+        try std.testing.expectEqual(writer.end, reader.seek);
+    }
+}
+
+test "native IO: scalar helpers reject mismatched types" {
+    var buffer: [32]u8 = undefined;
+
+    {
+        var writer = std.Io.Writer.fixed(&buffer);
+        const encoder = msgpack.Encoder{ .writer = &writer };
+        try encoder.writeFloat(1.0);
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader };
+        try std.testing.expectError(msgpack.MsgPackError.TypeMarkerReading, decoder.readInt());
+        reader.seek = 0;
+        try std.testing.expectError(msgpack.MsgPackError.TypeMarkerReading, decoder.readBool());
+    }
+
+    {
+        var writer = std.Io.Writer.fixed(&buffer);
+        const encoder = msgpack.Encoder{ .writer = &writer };
+        try encoder.writeInt(-1);
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader };
+        try std.testing.expectError(msgpack.MsgPackError.TypeMarkerReading, decoder.readUint());
+    }
+
+    {
+        var writer = std.Io.Writer.fixed(&buffer);
+        const encoder = msgpack.Encoder{ .writer = &writer };
+        try encoder.writeUint(std.math.maxInt(u64));
+
+        var reader = std.Io.Reader.fixed(writer.buffered());
+        const decoder = msgpack.Decoder{ .reader = &reader };
+        try std.testing.expectError(msgpack.MsgPackError.InvalidType, decoder.readInt());
+    }
+}
+
+test "EXT scalar convenience helpers" {
+    var buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+
+    const int_ext = try msgpack.extFromInt(0, std.math.minInt(i64), &buffer);
+    try std.testing.expectEqual(@as(i8, 0), int_ext.type);
+    try std.testing.expectEqual(std.math.minInt(i64), try int_ext.decodeInt());
+
+    const uint_ext = try msgpack.extFromUint(1, std.math.maxInt(u64), &buffer);
+    try std.testing.expectEqual(std.math.maxInt(u64), try uint_ext.decodeUint());
+
+    const bool_ext = try msgpack.extFromBool(2, true, &buffer);
+    try std.testing.expectEqual(true, try bool_ext.decodeBool());
+
+    const float_ext = try msgpack.extFromFloat(3, 1.5, &buffer);
+    try std.testing.expectEqual(@as(f64, 1.5), try float_ext.decodeFloat());
+    try std.testing.expectError(msgpack.MsgPackError.TypeMarkerReading, float_ext.decodeInt());
+
+    const big_uint_ext = try msgpack.extFromUint(4, std.math.maxInt(u64), &buffer);
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, big_uint_ext.decodeInt());
+
+    const negative_ext = try msgpack.extFromInt(5, -1, &buffer);
+    try std.testing.expectError(msgpack.MsgPackError.TypeMarkerReading, negative_ext.decodeUint());
+
+    // The body must contain exactly one scalar.
+    var trailing = [_]u8{ 0x01, 0x02 };
+    try std.testing.expectError(msgpack.MsgPackError.InvalidType, msgpack.EXT.init(6, &trailing).decodeInt());
+
+    var empty: [0]u8 = .{};
+    try std.testing.expectError(error.EndOfStream, msgpack.EXT.init(6, &empty).decodeInt());
+
+    // Too small an output buffer propagates the writer error.
+    var tiny: [1]u8 = undefined;
+    try std.testing.expectError(error.WriteFailed, msgpack.extFromInt(6, 300, &tiny));
+}
+
+test "Pack: allocator-free scalar helpers" {
+    var arr: [64]u8 = std.mem.zeroes([64]u8);
+    var write_buffer = fixedBufferStream(&arr);
+    var read_buffer = fixedBufferStream(&arr);
+    var p = pack.init(&write_buffer, &read_buffer);
+
+    try p.writeInt(-123456789);
+    try p.writeUint(std.math.maxInt(u64));
+    try p.writeBool(false);
+    try p.writeFloat(1.5);
+
+    try std.testing.expectEqual(@as(i64, -123456789), try p.readInt());
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try p.readUint());
+    try std.testing.expectEqual(false, try p.readBool());
+    try std.testing.expectEqual(@as(f64, 1.5), try p.readFloat());
+}
+
+test "PackerIO: allocator-free scalar helpers" {
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var reader = std.Io.Reader.fixed(&.{});
+    var packer = msgpack.PackerIO.init(&reader, &writer);
+
+    try packer.writeInt(-123456789);
+    try packer.writeUint(std.math.maxInt(u64));
+    try packer.writeBool(true);
+    try packer.writeFloat(1.5);
+
+    reader = std.Io.Reader.fixed(writer.buffered());
+    try std.testing.expectEqual(@as(i64, -123456789), try packer.readInt());
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try packer.readUint());
+    try std.testing.expectEqual(true, try packer.readBool());
+    try std.testing.expectEqual(@as(f64, 1.5), try packer.readFloat());
+}
+
 // ============================================================================
 // ParseLimits: error path coverage for limits not exercised elsewhere
 // ============================================================================

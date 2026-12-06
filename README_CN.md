@@ -211,6 +211,34 @@ const Id = struct {
 （与 `std.json.parseFromSliceLeaky` 类似），因此请传入 arena allocator 或优先
 使用 `parseAs`。
 
+### 标量辅助函数与 EXT 数据体
+
+有些协议会把一个 MessagePack 标量嵌在另一个值里，例如 `EXT` 数据体中的整数。
+`Encoder` 和 `Decoder` 提供了无需分配器的单标量读写辅助函数：
+
+```zig
+var buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+var writer = std.Io.Writer.fixed(&buffer);
+const encoder: msgpack.Encoder = .{ .writer = &writer };
+try encoder.writeInt(-42); // 还有 writeUint、writeBool、writeFloat
+
+var reader = std.Io.Reader.fixed(writer.buffered());
+const decoder: msgpack.Decoder = .{ .reader = &reader };
+const value = try decoder.readInt(); // 还有 readUint、readBool、readFloat
+```
+
+`EXT` 上的便捷封装基于同一组辅助函数。编码写入调用方提供的缓冲区；解码要求
+ext 数据体恰好包含一个标量：
+
+```zig
+var ext_buffer: [msgpack.MAX_SCALAR_LEN]u8 = undefined;
+const ext = try msgpack.extFromInt(0, value, &ext_buffer);
+const decoded = try ext.decodeInt(); // decoded == value
+```
+
+另外还提供 `extFromUint`、`extFromBool`、`extFromFloat`、`EXT.decodeUint`、
+`EXT.decodeBool` 和 `EXT.decodeFloat`。
+
 ### 双向读写 API
 
 现有代码可以继续使用 `PackerIO.init(reader, writer)`，或等价的
@@ -476,15 +504,16 @@ msgpack.MsgPackError.ExtDataTooLarge     // 扩展类型数据过大
 
 ## API 概览
 
-- **`msgpack.Encoder`**: 借用 `*std.Io.Writer`；`write(payload)` 不需要分配器，也不隐式刷新。
-- **`msgpack.Decoder`**: 借用 `*std.Io.Reader`；`read(allocator)` 读取一个由调用方拥有的 payload，支持运行时 `.limits`，省略时各字段均采用默认值。
+- **`msgpack.Encoder`**: 借用 `*std.Io.Writer`；`write(payload)` 不需要分配器，也不隐式刷新；`writeInt` / `writeUint` / `writeBool` / `writeFloat` 写入单个标量。
+- **`msgpack.Decoder`**: 借用 `*std.Io.Reader`；`read(allocator)` 读取一个由调用方拥有的 payload，支持运行时 `.limits`，省略时各字段均采用默认值。`readInt` / `readUint` / `readBool` / `readFloat` 无需分配器即可解码单个标量。
 - **`msgpack.PackerIO`**: 双向标准 I/O 编解码器；保留原有 `init(reader, writer)`、`write(payload)` 和 `read(allocator)` API。
 - **`msgpack.packIO`**: 等价于 `PackerIO.init` 的便捷构造函数。
 - **`msgpack.Pack`**: 基于泛型回调的编码器/解码器，使用默认解析限制。
 - **`msgpack.PackWithLimits`**: 基于泛型回调的编码器/解码器，在编译期接收解析限制。
 - **`msgpack.Payload`**: 表示任何 MessagePack 类型的联合体。提供创建和与不同数据类型交互的方法（例如 `mapPayload`、`strToPayload`、`mapGet`）。
+- **`msgpack.EXT`**: 扩展类型值；`decodeInt` / `decodeUint` / `decodeBool` / `decodeFloat` 读取标量数据体，`extFromInt` / `extFromUint` / `extFromBool` / `extFromFloat` 将标量编码到调用方拥有的缓冲区。
 - **`msgpack.ParseLimits`**: 解析器安全限制的配置结构体。
-- **常量结构体**: `FixLimits`、`IntBounds`、`FixExtLen`、`TimestampExt`、`MarkerBase` - 组织化的常量，提高代码清晰度。
+- **常量结构体**: `FixLimits`、`IntBounds`、`FixExtLen`、`TimestampExt`、`MarkerBase` - 组织化的常量，提高代码清晰度；`MAX_SCALAR_LEN` 是单个标量的最大编码长度。
 
 ### 类型转换方法
 
