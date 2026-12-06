@@ -3783,6 +3783,92 @@ test "iterative free: parser OOM cleans completed wide child" {
     try std.testing.checkAllAllocationFailures(allocator, Scenario.run, .{&input});
 }
 
+// ========== Ownership-Transfer Helpers ==========
+
+test "ownership: take detaches array elements and leaves nil" {
+    var root = try Payload.arrPayload(3, allocator);
+    defer root.free(allocator);
+
+    root.arr[0] = try Payload.strToPayload("first", allocator);
+    root.arr[1] = Payload.intToPayload(42);
+    root.arr[2] = try Payload.binToPayload(&[_]u8{ 1, 2, 3 }, allocator);
+
+    const taken = try root.take(0);
+    defer taken.free(allocator);
+
+    try expect(root.arr[0] == .nil);
+    try std.testing.expectEqualStrings("first", try taken.asStr());
+    try std.testing.expectEqual(@as(usize, 3), root.arr.len);
+}
+
+test "ownership: take rejects non-arrays and out-of-bounds indexes" {
+    var scalar = Payload.intToPayload(1);
+    try std.testing.expectError(Payload.Error.NotArray, scalar.take(0));
+
+    var root = try Payload.arrPayload(1, allocator);
+    defer root.free(allocator);
+    try std.testing.expectError(Payload.Error.IndexOutOfBounds, root.take(1));
+}
+
+test "ownership: fetchRemove transfers map entries to the caller" {
+    var root = Payload.mapPayload(allocator);
+    defer root.free(allocator);
+
+    try root.mapPut("keep", try Payload.strToPayload("kept", allocator));
+    try root.mapPut("drop", try Payload.strToPayload("dropped", allocator));
+
+    const removed = root.map.fetchRemove(.{ .str = msgpack.Str.init("drop") }).?;
+    defer removed.key.free(allocator);
+    defer removed.value.free(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), root.map.count());
+    try std.testing.expectEqualStrings("dropped", try removed.value.asStr());
+
+    const missing = root.map.fetchRemove(.{ .str = msgpack.Str.init("absent") });
+    try expect(missing == null);
+}
+
+test "ownership: freeShallow frees only the node and resets it to nil" {
+    var root = try Payload.arrPayload(2, allocator);
+    root.arr[0] = try Payload.strToPayload("child-a", allocator);
+    root.arr[1] = try Payload.binToPayload("child-b", allocator);
+
+    const first = root.arr[0];
+    const second = root.arr[1];
+    defer first.free(allocator);
+    defer second.free(allocator);
+
+    root.freeShallow(allocator);
+    try expect(root == .nil);
+    root.free(allocator); // No-op after freeShallow: cannot double-free.
+}
+
+test "ownership: freeShallow on str and scalar resets to nil" {
+    var str_payload = try Payload.strToPayload("owned", allocator);
+    str_payload.freeShallow(allocator);
+    try expect(str_payload == .nil);
+
+    var scalar = Payload.intToPayload(7);
+    scalar.freeShallow(allocator);
+    try expect(scalar == .nil);
+}
+
+test "ownership: freeShallow releases a map table after entries are detached" {
+    var root = Payload.mapPayload(allocator);
+    try root.mapPut("a", try Payload.strToPayload("value-a", allocator));
+    try root.mapPut("b", try Payload.strToPayload("value-b", allocator));
+
+    const a = root.map.fetchRemove(.{ .str = msgpack.Str.init("a") }).?;
+    const b = root.map.fetchRemove(.{ .str = msgpack.Str.init("b") }).?;
+    defer a.key.free(allocator);
+    defer a.value.free(allocator);
+    defer b.key.free(allocator);
+    defer b.value.free(allocator);
+
+    root.freeShallow(allocator);
+    try expect(root == .nil);
+}
+
 // ========== Large Data and Fuzz Tests ==========
 
 test "large data: array with 1000 elements" {

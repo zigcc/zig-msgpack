@@ -138,12 +138,19 @@ Payload.mapPayload(allocator: Allocator) Payload
 payload.getArrLen() !usize                           // 获取数组长度
 payload.getArrElement(index: usize) !Payload         // 获取元素
 payload.setArrElement(index: usize, val: Payload) !void  // 设置元素
+payload.take(index: usize) !Payload                  // 摘走元素并置为 nil（调用方拥有返回值）
 ```
 
 #### Map 操作
 ```zig
 payload.mapGet(key: []const u8) !?Payload           // 获取值（可能为 null）
 payload.mapPut(key: []const u8, val: Payload) !void // 插入/更新键值对
+payload.map.fetchRemove(key: Payload) ?KeyValuePair // 删除条目并把 key/value 交给调用方
+```
+
+#### 所有权转移
+```zig
+payload.freeShallow(allocator) // 只释放节点自身存储（不碰子节点），随后 payload 变为 .nil
 ```
 
 #### 类型转换

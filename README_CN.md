@@ -537,6 +537,40 @@ msgpack.MsgPackError.ExtDataTooLarge     // 扩展类型数据过大
 - `mapPutGeneric(key: Payload, value: Payload)`
 - `mapGetGeneric(key: Payload) ?Payload`
 
+**所有权转移**：
+- `fetchRemove(key: Payload) ?KeyValuePair` - 删除条目并把存储的 key 和 value 交给调用方
+
+### 所有权模型
+
+一个 payload 及其内部所有嵌套值都使用同一个分配器分配，即解码器或构造函数
+收到的那个分配器。这是稳定保证：
+
+- 标量（`nil`、`bool`、`int`、`uint`、`float`、`timestamp`）不拥有堆内存。
+- `str`、`bin` 和 `ext` 各自恰好拥有一段字节切片。
+- `arr` 恰好拥有其元素切片。
+- `map` 拥有哈希表以及表中存储的 key/value payload。
+
+`Payload.free(allocator)` 释放整棵树。如果只需要保留树的一部分（例如把 RPC
+信封中的元素交给调用方），请先把子节点摘出来：
+
+```zig
+// 信封：[type, msgid, method, params]
+var frame = try decoder.read(allocator);
+defer frame.free(allocator); // 被摘走的槽位已是 nil，这里始终安全。
+
+const params = try frame.take(3);
+defer params.free(allocator);
+const method = try frame.take(2);
+defer method.free(allocator);
+// frame 仍然拥有 type 和 msgid；frame.free 会释放它们。
+```
+
+- `Payload.take(index) !Payload` 摘走一个数组元素，并把该位置替换为 `.nil`。
+- `Map.fetchRemove(key) ?KeyValuePair` 删除一个 map 条目，同时返回存储的 key 和 value。
+- `Payload.freeShallow(allocator)` 只释放节点自身的存储（字符串/二进制字节、
+  数组切片或 map 哈希表），不碰子节点，然后把 payload 重置为 `.nil`。在摘走需要
+  保留的子节点之后使用它即可释放剩余的外壳。
+
 ## 实现说明
 
 ### 安全架构

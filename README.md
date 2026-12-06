@@ -556,6 +556,45 @@ msgpack.MsgPackError.ExtDataTooLarge     // Extension payload too large
 - `mapPutGeneric(key: Payload, value: Payload)`
 - `mapGetGeneric(key: Payload) ?Payload`
 
+**Ownership transfer**:
+- `fetchRemove(key: Payload) ?KeyValuePair` - removes an entry and returns the stored key and value to the caller
+
+### Ownership Model
+
+A payload and every value nested inside it are allocated with the same
+allocator, the one passed to the decoder or constructor. This is a stable
+guarantee:
+
+- Scalars (`nil`, `bool`, `int`, `uint`, `float`, `timestamp`) own no heap memory.
+- `str`, `bin` and `ext` own exactly one byte slice.
+- `arr` owns exactly its element slice.
+- `map` owns its hash table plus the key/value payloads stored in it.
+
+`Payload.free(allocator)` releases the whole tree. When only part of the tree
+should survive (for example, handing out elements of an RPC envelope), detach
+the children first:
+
+```zig
+// Envelope: [type, msgid, method, params]
+var frame = try decoder.read(allocator);
+defer frame.free(allocator); // Detached slots are nil, so this stays safe.
+
+const params = try frame.take(3);
+defer params.free(allocator);
+const method = try frame.take(2);
+defer method.free(allocator);
+// frame still owns type and msgid; frame.free releases them.
+```
+
+- `Payload.take(index) !Payload` detaches one array element and replaces it
+  with `.nil`.
+- `Map.fetchRemove(key) ?KeyValuePair` removes a map entry and returns both the
+  stored key and value.
+- `Payload.freeShallow(allocator)` frees only the node's own storage (string or
+  binary bytes, array slice, or map table) without touching children, then
+  resets the payload to `.nil`. It is useful after detaching the children you
+  want to keep.
+
 ## Implementation Notes
 
 ### Security Architecture

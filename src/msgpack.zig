@@ -1322,6 +1322,15 @@ pub const Map = struct {
         return self.map.get(key_payload);
     }
 
+    /// Remove `key` from the map and return the stored key/value pair.
+    ///
+    /// The caller owns both payloads after this call; the map no longer
+    /// references them. Returns null when the key is absent.
+    pub fn fetchRemove(self: *Self, key: Payload) ?KeyValuePair {
+        const removed = self.map.fetchRemove(key) orelse return null;
+        return KeyValuePair{ .key = removed.key, .value = removed.value };
+    }
+
     /// Put or update a key-value pair (internal, no cloning)
     /// Used by deserialization where keys are already allocated
     fn putInternal(self: *Self, key: Payload, value: Payload) !void {
@@ -1424,12 +1433,24 @@ pub const Map = struct {
 
 /// Entity to store msgpack
 ///
+/// Allocation model (stable guarantee): a payload and every value nested in
+/// it are allocated with the same allocator, the one passed to the decoder or
+/// constructor. Scalars (`nil`, `bool`, `int`, `uint`, `float`, `timestamp`)
+/// own no heap memory; `str`, `bin` and `ext` own one byte slice; `arr` owns
+/// its element slice; `map` owns its hash table together with the key/value
+/// payloads stored in it.
+///
+/// `free` releases the whole tree. To keep part of a tree, detach the wanted
+/// children first with `take` or `Map.fetchRemove`, then free the remainder
+/// (possibly with `freeShallow`).
+///
 /// Note: The payload and its subvalues must have the same allocator
 pub const Payload = union(enum) {
     /// the error for Payload
     pub const Error = error{
         NotMap,
         NotArray,
+        IndexOutOfBounds,
     };
 
     nil: void,
@@ -1458,6 +1479,24 @@ pub const Payload = union(enum) {
             return Error.NotArray;
         }
         return self.arr.len;
+    }
+
+    /// Detach array element `index` and replace it with `.nil`.
+    ///
+    /// The caller owns the returned value. The array stays valid and can
+    /// still be freed normally; the detached element is no longer reachable
+    /// from it. Returns `NotArray` for non-array payloads and
+    /// `IndexOutOfBounds` when `index >= arr.len`.
+    pub fn take(self: *Payload, index: usize) !Payload {
+        if (self.* != .arr) {
+            return Error.NotArray;
+        }
+        if (index >= self.arr.len) {
+            return Error.IndexOutOfBounds;
+        }
+        const child = self.arr[index];
+        self.arr[index] = Payload.nilToPayload();
+        return child;
     }
 
     /// get map's element by string key (backward compatible)
@@ -1713,6 +1752,36 @@ pub const Payload = union(enum) {
                 },
             }
         }
+    }
+
+    /// Free only this node's own heap storage, leaving child values intact.
+    ///
+    /// This is the counterpart of `free` for callers that want to keep some
+    /// children: detach them first with `take` or `Map.fetchRemove` (or copy
+    /// them out), then call `freeShallow`. Afterwards the payload is reset to
+    /// `.nil`, so a later `free` is a no-op and cannot double-free.
+    ///
+    /// What "own storage" means per type:
+    /// - `nil`, `bool`, `int`, `uint`, `float`, `timestamp`: nothing.
+    /// - `str`, `bin`, `ext`: the byte slice.
+    /// - `arr`: the element slice; elements are not freed.
+    /// - `map`: the hash table; keys and values are not freed and become
+    ///   unreachable, so detach them first.
+    ///
+    /// The allocator must be the one that created this payload.
+    pub fn freeShallow(self: *Payload, allocator: Allocator) void {
+        switch (self.*) {
+            .nil, .bool, .int, .uint, .float, .timestamp => {},
+            .str => |s| allocator.free(s.value()),
+            .bin => |b| allocator.free(b.value()),
+            .ext => |e| allocator.free(e.data),
+            .arr => |arr| allocator.free(arr),
+            .map => |map| {
+                var owned = map;
+                owned.deinit();
+            },
+        }
+        self.* = Payload.nilToPayload();
     }
 
     /// get an i64 value from payload
