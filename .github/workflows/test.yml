@@ -32,7 +32,7 @@ jobs:
                     - arch_config: macos-arm64
                       os: macos-latest
                       arch: arm64
-                      runner: macos-14
+                      runner: macos-latest
                     # Windows x86_64
                     - arch_config: windows-x86_64
                       os: windows-latest
@@ -42,7 +42,7 @@ jobs:
         runs-on: ${{ matrix.runner }}
         steps:
             - name: Checkout code
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
               with:
                   fetch-depth: 0
 
