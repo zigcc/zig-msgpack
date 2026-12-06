@@ -267,14 +267,18 @@ pub const ValueOptions = struct {
 /// A decoded value plus the arena that owns all of its allocations.
 ///
 /// `value` must not outlive `deinit`. Call `deinit` exactly once; it releases
-/// the value and every nested allocation in one step.
+/// the value and every nested allocation in one step. The arena lives on the
+/// heap so allocators retained by decoded containers stay valid after the
+/// `Parsed` value is returned or moved.
 pub fn Parsed(comptime T: type) type {
     return struct {
         value: T,
-        arena: std.heap.ArenaAllocator,
+        arena: *std.heap.ArenaAllocator,
 
-        pub fn deinit(self: *@This()) void {
+        pub fn deinit(self: @This()) void {
+            const child_allocator = self.arena.child_allocator;
             self.arena.deinit();
+            child_allocator.destroy(self.arena);
         }
     };
 }
@@ -336,10 +340,19 @@ fn writeTypedValue(encoder: anytype, value: anytype, comptime options: ValueOpti
                 try encoder.writeUint(v);
             }
         },
-        .float, .comptime_float => try encoder.writeFloat(std.math.lossyCast(f64, value)),
+        .float => {
+            const as_f64: f64 = @floatCast(value);
+            // MessagePack has no format wider than f64; reject values that
+            // would silently lose precision instead of claiming losslessness.
+            if (@typeInfo(T).float.bits > 64 and @as(T, as_f64) != value) {
+                return MsgPackError.InputValueTooLarge;
+            }
+            try encoder.writeFloat(as_f64);
+        },
+        .comptime_float => try encoder.writeFloat(std.math.lossyCast(f64, value)),
         .optional => {
             if (value) |inner| {
-                try writeTypedValue(encoder, inner, options, depth + 1);
+                try writeTypedValue(encoder, inner, options, depth);
             } else {
                 try encoder.writeNilValue();
             }
@@ -354,16 +367,18 @@ fn writeTypedValue(encoder: anytype, value: anytype, comptime options: ValueOpti
                 }
             },
             .one => {
-                // String literals are `*const [N:0]u8`; treat them as text.
+                // String literals are `*const [N:0]u8`; treat sentinel-terminated
+                // byte arrays as text, and plain byte-array pointers as arrays so
+                // they round-trip through the fixed-array decoder.
                 const Child = ptr.child;
-                const child_is_u8_array = comptime switch (@typeInfo(Child)) {
-                    .array => |arr| arr.child == u8,
+                const child_is_str_literal = comptime switch (@typeInfo(Child)) {
+                    .array => |arr| arr.child == u8 and arrayHasSentinel(arr),
                     else => false,
                 };
-                if (comptime pointerIsConst(ptr) and child_is_u8_array) {
+                if (comptime pointerIsConst(ptr) and child_is_str_literal) {
                     try encoder.writeStringValue(value);
                 } else {
-                    try writeTypedValue(encoder, value.*, options, depth + 1);
+                    try writeTypedValue(encoder, value.*, options, depth);
                 }
             },
             else => @compileError("msgpack: unsupported pointer type for writeValue: " ++ @typeName(T)),
@@ -472,6 +487,11 @@ fn unionFieldType(comptime T: type, comptime index: usize) type {
 fn pointerIsConst(comptime info: std.builtin.Type.Pointer) bool {
     if (comptime @hasField(std.builtin.Type.Pointer, "is_const")) return info.is_const;
     return info.attrs.@"const";
+}
+
+fn arrayHasSentinel(comptime info: std.builtin.Type.Array) bool {
+    if (comptime @hasField(std.builtin.Type.Array, "sentinel_ptr")) return info.sentinel_ptr != null;
+    return info.sentinel != null;
 }
 
 /// True when `T` is a container type that declares `name`.
@@ -3136,6 +3156,9 @@ fn DecoderCore(
         /// Allocations are made with `allocator`. On error, partially decoded
         /// values are not freed (matching std.json's "leaky" parser); use
         /// `parseAs` with an arena-backed `Parsed(T)` for automatic cleanup.
+        /// Hash maps are supported when their context type is zero-sized
+        /// (`std.AutoHashMap`, `std.StringHashMap`, ...); maps with runtime
+        /// context state need a `msgpackRead` hook.
         pub fn readAs(self: Self, comptime T: type, allocator: Allocator) !T {
             var reader = TypedReader(Self){ .decoder = self };
             return reader.readAs(T, allocator);
@@ -3155,8 +3178,12 @@ fn DecoderCore(
 
         /// Typed decoding into `Parsed(T)` with explicit `ValueOptions`.
         pub fn parseAsWithOptions(self: Self, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !Parsed(T) {
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            errdefer arena.deinit();
+            const arena = try allocator.create(std.heap.ArenaAllocator);
+            arena.* = std.heap.ArenaAllocator.init(allocator);
+            errdefer {
+                arena.deinit();
+                allocator.destroy(arena);
+            }
 
             var reader = TypedReader(Self){ .decoder = self };
             const value = try reader.readAsWithOptions(T, arena.allocator(), options);
@@ -3419,6 +3446,9 @@ fn TypedReader(comptime DecoderImpl: type) type {
     return struct {
         decoder: DecoderImpl,
         pushed_marker: ?u8 = null,
+        /// Container depth of the hook currently executing; public `readAs`
+        /// calls from a hook continue from this budget instead of resetting.
+        base_depth: usize = 0,
 
         const Self = @This();
 
@@ -3488,6 +3518,24 @@ fn TypedReader(comptime DecoderImpl: type) type {
             return .{ .key = try self.decoder.readData(allocator, len), .owned = true };
         }
 
+        /// Read any MessagePack integer as i128 so the full uint64 range
+        /// survives before the caller's range-checked cast.
+        fn readIntegerWide(self: *Self, marker_u8: u8) !i128 {
+            switch (self.markerOf(marker_u8)) {
+                .POSITIVE_FIXINT => return marker_u8,
+                .NEGATIVE_FIXINT => return @as(i8, @bitCast(marker_u8)),
+                .UINT8 => return try self.decoder.readTypedInt(u8),
+                .UINT16 => return try self.decoder.readTypedInt(u16),
+                .UINT32 => return try self.decoder.readTypedInt(u32),
+                .UINT64 => return @intCast(try self.decoder.readTypedInt(u64)),
+                .INT8 => return try self.decoder.readTypedInt(i8),
+                .INT16 => return try self.decoder.readTypedInt(i16),
+                .INT32 => return try self.decoder.readTypedInt(i32),
+                .INT64 => return try self.decoder.readTypedInt(i64),
+                else => return MsgPackError.InvalidType,
+            }
+        }
+
         fn skipBytes(self: *Self, len: usize) !void {
             var remaining = len;
             var scratch: [512]u8 = undefined;
@@ -3500,7 +3548,7 @@ fn TypedReader(comptime DecoderImpl: type) type {
         }
 
         fn skipValue(self: *Self, marker_u8: u8, depth: usize) !void {
-            if (depth > self.decoder.parse_limits.max_depth) return MsgPackError.MaxDepthExceeded;
+            if (depth >= self.decoder.parse_limits.max_depth) return MsgPackError.MaxDepthExceeded;
 
             const marker = self.markerOf(marker_u8);
             switch (marker) {
@@ -3570,7 +3618,7 @@ fn TypedReader(comptime DecoderImpl: type) type {
 
         /// Public hook surface: read with explicit options.
         pub fn readAsWithOptions(self: *Self, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !T {
-            return self.readValue(T, allocator, options, 0);
+            return self.readValue(T, allocator, options, self.base_depth);
         }
 
         /// Public hook surface: read a str value.
@@ -3603,7 +3651,10 @@ fn TypedReader(comptime DecoderImpl: type) type {
             const marker_u8 = try self.readMarker();
             const payload = try self.decoder.readExtValueOrTimestamp(self.markerOf(marker_u8), allocator);
             return switch (payload) {
-                .timestamp => |timestamp| timestamp,
+                .timestamp => |timestamp| {
+                    if (timestamp.nanoseconds > TimestampExt.NANOSECONDS_MAX) return MsgPackError.InvalidType;
+                    return timestamp;
+                },
                 else => {
                     payload.free(allocator);
                     return MsgPackError.InvalidType;
@@ -3657,10 +3708,12 @@ fn TypedReader(comptime DecoderImpl: type) type {
                 const val = try self.readValue(V, allocator, options, depth + 1);
                 if (comptime managed) {
                     const gop = try map.getOrPut(key);
+                    if (gop.found_existing) return MsgPackError.InvalidType;
                     gop.key_ptr.* = key;
                     gop.value_ptr.* = val;
                 } else {
                     const gop = try map.getOrPut(allocator, key);
+                    if (gop.found_existing) return MsgPackError.InvalidType;
                     gop.key_ptr.* = key;
                     gop.value_ptr.* = val;
                 }
@@ -3669,16 +3722,26 @@ fn TypedReader(comptime DecoderImpl: type) type {
         }
 
         fn readValue(self: *Self, comptime T: type, allocator: Allocator, comptime options: ValueOptions, depth: usize) anyerror!T {
-            if (depth > self.decoder.parse_limits.max_depth) return MsgPackError.MaxDepthExceeded;
+            if (depth >= self.decoder.parse_limits.max_depth) return MsgPackError.MaxDepthExceeded;
 
             if (comptime T == Payload) {
                 const marker_u8 = try self.readMarker();
                 const marker = self.markerOf(marker_u8);
                 if (try self.decoder.readSimpleTypeFast(marker, marker_u8)) |payload| return payload;
-                return self.decoder.readComplex(allocator, marker, marker_u8);
+
+                // Continue the existing depth budget inside the dynamic parser
+                // instead of starting a fresh one.
+                var sub_decoder = self.decoder;
+                sub_decoder.parse_limits.max_depth = self.decoder.parse_limits.max_depth -| depth;
+                return sub_decoder.readComplex(allocator, marker, marker_u8);
             }
 
-            if (comptime hasTypeDecl(T, "msgpackRead")) return T.msgpackRead(self, allocator);
+            if (comptime hasTypeDecl(T, "msgpackRead")) {
+                const saved_depth = self.base_depth;
+                self.base_depth = depth;
+                defer self.base_depth = saved_depth;
+                return T.msgpackRead(self, allocator);
+            }
 
             if (comptime T == Str) {
                 const marker_u8 = try self.readMarker();
@@ -3709,19 +3772,9 @@ fn TypedReader(comptime DecoderImpl: type) type {
                     return {};
                 },
                 .bool => return self.decoder.readBoolValue(marker),
-                .int => |info| {
-                    if (info.signedness == .signed) {
-                        const v = self.decoder.readIntValue(marker_u8) catch |err| switch (err) {
-                            error.TypeMarkerReading => return MsgPackError.InvalidType,
-                            else => return err,
-                        };
-                        return std.math.cast(T, v) orelse MsgPackError.InvalidType;
-                    }
-                    const v = self.decoder.readUintValue(marker_u8) catch |err| switch (err) {
-                        error.TypeMarkerReading => return MsgPackError.InvalidType,
-                        else => return err,
-                    };
-                    return std.math.cast(T, v) orelse MsgPackError.InvalidType;
+                .int => {
+                    const wide = try self.readIntegerWide(marker_u8);
+                    return std.math.cast(T, wide) orelse MsgPackError.InvalidType;
                 },
                 .float => {
                     const v = try self.decoder.readFloatValue(marker);
@@ -3731,7 +3784,7 @@ fn TypedReader(comptime DecoderImpl: type) type {
                 .optional => |opt| {
                     if (marker == .NIL) return null;
                     self.unreadMarker(marker_u8);
-                    const child_value = try self.readValue(opt.child, allocator, options, depth + 1);
+                    const child_value = try self.readValue(opt.child, allocator, options, depth);
                     return child_value;
                 },
                 .pointer => |ptr| switch (ptr.size) {
@@ -3754,7 +3807,7 @@ fn TypedReader(comptime DecoderImpl: type) type {
                     .one => {
                         const item = try allocator.create(ptr.child);
                         self.unreadMarker(marker_u8);
-                        item.* = try self.readValue(ptr.child, allocator, options, depth + 1);
+                        item.* = try self.readValue(ptr.child, allocator, options, depth);
                         return item;
                     },
                     else => @compileError("msgpack: unsupported pointer type for readAs: " ++ @typeName(T)),
@@ -3804,6 +3857,7 @@ fn TypedReader(comptime DecoderImpl: type) type {
                                 var matched = false;
                                 inline for (0..comptime structFieldCount(T)) |i| {
                                     if (!matched and std.mem.eql(u8, key, structFieldName(T, i))) {
+                                        if (decoded[i]) return MsgPackError.InvalidType; // duplicate field
                                         matched = true;
                                         @field(out, structFieldName(T, i)) = try self.readValue(structFieldType(T, i), allocator, options, depth + 1);
                                         decoded[i] = true;
@@ -3843,8 +3897,8 @@ fn TypedReader(comptime DecoderImpl: type) type {
                             return std.meta.stringToEnum(T, name) orelse MsgPackError.InvalidType;
                         },
                         else => {
-                            const v = try self.decoder.readIntValue(marker_u8);
-                            const tag = std.math.cast(en.tag_type, v) orelse return MsgPackError.InvalidType;
+                            const wide = try self.readIntegerWide(marker_u8);
+                            const tag = std.math.cast(en.tag_type, wide) orelse return MsgPackError.InvalidType;
                             return std.enums.fromInt(T, tag) orelse MsgPackError.InvalidType;
                         },
                     }
@@ -3873,6 +3927,12 @@ fn TypedReader(comptime DecoderImpl: type) type {
                         }
                     }
                     return MsgPackError.InvalidType;
+                },
+                .error_union => |eu| {
+                    // Only successful values are representable on the wire.
+                    self.unreadMarker(marker_u8);
+                    const payload = try self.readValue(eu.payload, allocator, options, depth);
+                    return payload;
                 },
                 else => @compileError("msgpack: unsupported type for readAs: " ++ @typeName(T)),
             }
@@ -3936,6 +3996,14 @@ pub fn PackWithLimits(
             return encoder.writeValue(value);
         }
 
+        /// Typed encoding with explicit `ValueOptions`.
+        pub fn writeValueWithOptions(self: Self, value: anytype, comptime options: ValueOptions) !void {
+            const encoder = EncoderCore(WriteContext, WriteError, writeFn){
+                .write_context = self.write_context,
+            };
+            return encoder.writeValueWithOptions(value, options);
+        }
+
         /// Typed decoding into `T`; see `Decoder.readAs`.
         pub fn readAs(self: Self, comptime T: type, allocator: Allocator) !T {
             const decoder = DecoderCore(ReadContext, ReadError, readFn){
@@ -3945,6 +4013,15 @@ pub fn PackWithLimits(
             return decoder.readAs(T, allocator);
         }
 
+        /// Typed decoding into `T` with explicit `ValueOptions`.
+        pub fn readAsWithOptions(self: Self, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !T {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.readAsWithOptions(T, allocator, options);
+        }
+
         /// Typed decoding into an arena-backed `Parsed(T)`.
         pub fn parseAs(self: Self, comptime T: type, allocator: Allocator) !Parsed(T) {
             const decoder = DecoderCore(ReadContext, ReadError, readFn){
@@ -3952,6 +4029,15 @@ pub fn PackWithLimits(
                 .parse_limits = limits,
             };
             return decoder.parseAs(T, allocator);
+        }
+
+        /// Typed decoding into `Parsed(T)` with explicit `ValueOptions`.
+        pub fn parseAsWithOptions(self: Self, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !Parsed(T) {
+            const decoder = DecoderCore(ReadContext, ReadError, readFn){
+                .read_context = self.read_context,
+                .parse_limits = limits,
+            };
+            return decoder.parseAsWithOptions(T, allocator, options);
         }
     };
 }
@@ -4172,14 +4258,29 @@ pub const PackerIO = struct {
         return self.packer.writeValue(value);
     }
 
+    /// Typed encoding with explicit `ValueOptions`.
+    pub fn writeValueWithOptions(self: *PackerIO, value: anytype, comptime options: ValueOptions) !void {
+        return self.packer.writeValueWithOptions(value, options);
+    }
+
     /// Typed decoding into `T`; see `Decoder.readAs`.
     pub fn readAs(self: *PackerIO, comptime T: type, allocator: Allocator) !T {
         return self.packer.readAs(T, allocator);
     }
 
+    /// Typed decoding into `T` with explicit `ValueOptions`.
+    pub fn readAsWithOptions(self: *PackerIO, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !T {
+        return self.packer.readAsWithOptions(T, allocator, options);
+    }
+
     /// Typed decoding into an arena-backed `Parsed(T)`.
     pub fn parseAs(self: *PackerIO, comptime T: type, allocator: Allocator) !Parsed(T) {
         return self.packer.parseAs(T, allocator);
+    }
+
+    /// Typed decoding into `Parsed(T)` with explicit `ValueOptions`.
+    pub fn parseAsWithOptions(self: *PackerIO, comptime T: type, allocator: Allocator, comptime options: ValueOptions) !Parsed(T) {
+        return self.packer.parseAsWithOptions(T, allocator, options);
     }
 };
 

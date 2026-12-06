@@ -200,6 +200,7 @@ const Id = struct {
 
     pub fn msgpackRead(r: anytype, allocator: std.mem.Allocator) !Id {
         const bytes = try r.readBinary(allocator);
+        defer allocator.free(bytes);
         if (bytes.len != 16) return error.InvalidType;
         return .{ .bytes = bytes[0..16].* };
     }
